@@ -2,7 +2,7 @@
 
 Includes a guard decorator that requires a network/station/campaign context
 to be set on a workflow handler, and a utility for computing merge signatures
-from shotdata + kin_position TileDB arrays.
+from the shotdata and kin_position datasets of a campaign.
 """
 
 from collections.abc import Callable
@@ -15,14 +15,18 @@ from typing import (
 )
 
 import numpy as np
-from earthscope_sfg_tools.tiledb_integration import (
-    TDBKinPositionArray,
-    TDBShotDataArray,
-)
 
 from earthscope_sfg_workflows.logging import ProcessLogger as logger
 
 P = ParamSpec("P")
+
+
+class HasUniqueDates(Protocol):
+    """A dataset that can list the UTC days it holds rows for."""
+
+    def get_unique_dates(self) -> np.ndarray: ...
+
+
 R = TypeVar("R")
 
 
@@ -53,17 +57,17 @@ def check_network_station_campaign(
 
 
 def get_merge_signature_shotdata(
-    shotdata: TDBShotDataArray, kin_position: TDBKinPositionArray
+    shotdata: HasUniqueDates, kin_position: HasUniqueDates
 ) -> tuple[list[str], list[np.datetime64]]:
     """
     Get the merge signature for the shotdata and kin_position data
 
     Parameters
     ----------
-    shotdata : TDBShotDataArray
-        The shotdata array
-    kin_position : TDBKinPositionArray
-        The kinposition array
+    shotdata : HasUniqueDates
+        The shotdata dataset
+    kin_position : HasUniqueDates
+        The kin-position dataset
 
     Returns
     -------
@@ -72,12 +76,8 @@ def get_merge_signature_shotdata(
     """
 
     merge_signature = []
-    shotdata_dates: np.ndarray = shotdata.get_unique_dates(
-        "pingTime"
-    )  # get the unique dates from the shotdata
-    kin_position_dates: np.ndarray = kin_position.get_unique_dates(
-        "time"
-    )  # get the unique dates from the kin_position
+    shotdata_dates = shotdata.get_unique_dates()
+    kin_position_dates = kin_position.get_unique_dates()
 
     # get the intersection of the dates
     dates = np.intersect1d(shotdata_dates, kin_position_dates).tolist()

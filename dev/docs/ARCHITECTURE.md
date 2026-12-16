@@ -33,7 +33,7 @@ flowchart LR
 
     ES[("EarthScope Archive\nhttps://data.earthscope.org")]
     DISK[("Local filesystem\nraw files already on disk")]
-    TDB[("TileDB arrays\nkin · shotdata · acoustic")]
+    TDB[("SFG Iceberg catalog\nL0 · L1 PPP · L2 shotdata")]
     PRIDE(["PRIDE-PPP\nkinematic solver"])
     GP(["GARPOS\nacoustic inversion"])
     OUT["Plots + result CSVs\n.png  /GARPOS/results/"]
@@ -68,7 +68,7 @@ flowchart LR
 | 2 | `set_network_station_campaign()` | Creates campaign & station directories; loads site metadata from archive |
 | 3a | `ingest_discover_archive()` + `download_data(kinds=…)` | Catalogs remote URLs then downloads raw files (NovAtel, Sonardyne, CTD, …) into `campaign/raw/` |
 | 3b | `ingest_add_local_data(path)` | Scans a local directory and catalogs every recognized file — use when raw data is already on disk |
-| 4 | `preprocess_run_pipeline_sv3()` | Converts NovAtel → RINEX, runs PRIDE-PPP, builds kinematic + refined shotdata TileDB arrays |
+| 4 | `preprocess_run_pipeline_sv3()` | Converts NovAtel → RINEX, runs PRIDE-PPP, ingests raw files, PPP positions and refined shotdata into the SFG Iceberg catalog |
 | 5 | `midprocess_prep_garpos()` | Parses survey shotdata CSVs and applies pre-filters (SNR, DBV, XC, distance, PRIDE WRMS) |
 | 6 | `modeling_run_garpos()` | Runs GARPOS inversion; writes results to `campaign/processed/<survey>/GARPOS/results/` |
 | 7 | `modeling_plot_*()` | Writes diagnostic plots (residuals, time-series) to the GARPOS results directory |
@@ -93,7 +93,7 @@ flowchart TB
     %% ── Orchestration ───────────────────────────────────────────────────
     subgraph ORCH["Orchestration Layer"]
         WS["Workspace\nsession pool keyed by (network, station)\ncontrols port injection"]
-        SS["StationSession\nnetwork + station fixed at construction\ncampaign + survey mutable slots\nTileDB arrays opened once"]
+        SS["StationSession\nnetwork + station fixed at construction\ncampaign + survey mutable slots\nIceberg catalog opened on first use"]
     end
 
     %% ── Services ────────────────────────────────────────────────────────
@@ -108,8 +108,8 @@ flowchart TB
 
     %% ── Pipelines ───────────────────────────────────────────────────────
     subgraph PIPE["Pipeline Layer"]
-        SV3["SV3Pipeline\nNovAtel → RINEX → PRIDE-PPP → shotdata TileDB"]
-        QCP["QCPipeline\nQC-PIN → RINEX → PRIDE-PPP → shotdata TileDB"]
+        SV3["SV3Pipeline\nNovAtel → Iceberg → RINEX → PRIDE-PPP → L2 shotdata"]
+        QCP["QCPipeline\nQC-PIN → Iceberg → RINEX → PRIDE-PPP → L2 shotdata"]
     end
 
     %% ── Domain ──────────────────────────────────────────────────────────
@@ -138,7 +138,7 @@ flowchart TB
         PRIDE_E(["PRIDE-PPP\nkinematic solver"])
         GP_E(["GARPOS solver"])
         S3_E[("AWS S3\npush/pull processed data")]
-        TDB_E[("TileDB arrays\nacoustic · kin · shotdata · gnss_obs")]
+        TDB_E[("SFG Iceberg catalog\ngnss_obs · PPP · shotdata")]
         ARCH_E[("EarthScope Seafloor Archive\nhttps://…")]
     end
 
@@ -183,8 +183,8 @@ flowchart TB
 | Entry Points | `WorkflowHandler`, `sfgtools` CLI | No — delegates everything |
 | Orchestration | `Workspace`, `StationSession` | No — holds ports, never calls them |
 | Service | `IngestService`, `ProcessingService`, `SyncService` | Yes — through ports only |
-| Modeling | `GarposHandler` | Yes — calls TileDB + filesystem directly |
-| Pipelines | `SV3Pipeline`, `QCPipeline` | Yes — calls PRIDE-PPP, TileDB |
+| Modeling | `GarposHandler` | Yes — reads the Iceberg catalog + filesystem directly |
+| Pipelines | `SV3Pipeline`, `QCPipeline` | Yes — calls PRIDE-PPP, `sfg` |
 | Domain | `FileManager`, `model.py` | `FileManager` yes (via FileStorePort); `model.py` never |
 | Port interfaces | `AssetCatalogPort`, `FileStorePort`, `ArchiveSourcePort` | Protocol definitions — no implementation |
 | Adapters | `AssetCatalog`, `FsspecFileStore`, `EarthScopeArchive` | Yes — this is where real I/O happens |
@@ -197,8 +197,8 @@ flowchart TB
 
 **`Environment` singleton.** `WorkflowHandler` and `Workspace` read `WORKING_ENVIRONMENT`, `S3_SYNC_BUCKET`, and `MAIN_DIRECTORY_GEOLAB` from the `Environment` singleton at construction time. No environment variable is threaded through initializer chains — components call the singleton directly when they need a value.
 
-**Session identity.** `StationSession.network` and `StationSession.station` are fixed at construction. TileDB arrays are opened once and held for the session lifetime. Switching campaigns (via `set_campaign`) only touches directory creation and metadata resolution — it never rebuilds arrays.
+**Session identity.** `StationSession.network` and `StationSession.station` are fixed at construction. The workspace's SFG Iceberg catalog is opened on first use and held for the session lifetime. Switching campaigns (via `set_campaign`) only touches directory creation and metadata resolution; each campaign's tables are reached through `StationSession.campaign_tables()`, and cached pipelines are rebuilt for the new campaign.
 
 **Lazy services.** `IngestService`, `ProcessingService`, and `SyncService` are constructed on first access via `@property` on `StationSession`. This keeps construction cheap and avoids circular imports between the session and service modules.
 
-**Pure domain.** `model.py` contains only frozen dataclasses and pure path-math. No imports from services, adapters, or external libraries beyond `upath` and `datetime`. Every layout (`CampaignLayout`, `TileDBLayout`, …) can be instantiated and inspected in tests with zero side-effects.
+**Pure domain.** `model.py` contains only frozen dataclasses and pure path-math. No imports from services, adapters, or external libraries beyond `upath` and `datetime`. Every layout (`CampaignLayout`, `GARPOSLayout`, …) can be instantiated and inspected in tests with zero side-effects.

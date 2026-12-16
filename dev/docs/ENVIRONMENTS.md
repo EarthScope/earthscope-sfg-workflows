@@ -43,7 +43,7 @@ flowchart TD
 
 ## Workspace root resolution
 
-The root directory determines where all local data (raw files, TileDB arrays, GARPOS results) is stored. Resolution order is the same for both environments, but GEOLAB pre-populates `MAIN_DIRECTORY_GEOLAB` so the fallback is always used.
+The root directory determines where all local data (raw files, the Iceberg catalog, GARPOS results) is stored. Resolution order is the same for both environments, but GEOLAB pre-populates `MAIN_DIRECTORY_GEOLAB` so the fallback is always used.
 
 ```mermaid
 flowchart LR
@@ -166,7 +166,7 @@ flowchart TD
     CALL(["midprocess_parse_surveys(override=…)"])
     CHECK_BUCKET{"S3_SYNC_BUCKET\nconfigured?"}
     PULL["sync_from_s3(overwrite=override)\npull campaign data from S3\nbefore parsing"]
-    PARSE["session.pipeline.parse_surveys()\nread TileDB shotdata\nwrite per-survey CSVs"]
+    PARSE["session.pipeline.parse_surveys()\nread catalog shotdata\nwrite per-survey CSVs"]
     DONE(["Survey CSVs written"])
 
     CALL --> CHECK_BUCKET
@@ -177,36 +177,39 @@ flowchart TD
     style PULL fill:#e3f2fd,stroke:#1565C0
 ```
 
-The parsing logic itself — reading TileDB arrays, filtering, writing CSVs — is identical in both environments.
+The parsing logic itself — reading the catalog, filtering, writing CSVs — is identical in both environments.
 
 ---
 
-## TileDB arrays and GARPOS
+## The Iceberg catalog and GARPOS
 
-> **Note:** The behaviour described in this section reflects **intended design**, not the current implementation. Neither remote TileDB URIs nor the GEOLAB-only GarposHandler guard are implemented yet.
+> **Note:** The GEOLAB column below is **intended design**: a remote (Glue)
+> catalog is supported by `data_mgmt.iceberg.glue_catalog` but no session uses
+> it yet, and the GEOLAB-only GarposHandler guard is not implemented.
 
 ### Current state
 
-TileDB arrays are always built and opened as **local directories** under `<workspace_root>/<network>/<station>/TileDB/`. The path is derived from `TileDBLayout.for_station()` and is a plain `UPath` rooted at the workspace directory — there are no environment checks and no S3 URI construction anywhere in the array-creation path.
+Every session opens the workspace's **local** SFG Iceberg catalog,
+`<workspace_root>/Iceberg` (`DirectoryTree.iceberg_warehouse`): a SQLite
+catalog with Parquet table data, shared by every network, station and
+campaign. Rows are written and read through the `sfg` binary of
+`earthscope-sfg-tools`; `StationSession.campaign_tables()` gives one
+campaign's datasets.
 
 `GarposHandler` has no environment guards and runs identically in both environments.
 
 ### Intended design (not yet implemented)
 
-The intended split is:
-
 | Step | LOCAL | GEOLAB (intended) |
 |------|-------|-------------------|
-| Preprocessing (SV3/QC pipelines) | Build TileDB arrays locally | Build TileDB arrays locally |
-| TileDB storage | Local filesystem under workspace root | Remote S3 URI (`s3://bucket/…/TileDB/`) |
-| GARPOS modeling | Not intended for production use | Primary use case — open remote TileDB URIs directly |
+| Preprocessing (SV3/QC pipelines) | Local catalog | Glue catalog, tables in S3 |
+| GARPOS modeling | Not intended for production use | Primary use case — read the Glue catalog directly |
 | GarposHandler guard | Should warn / raise | Unrestricted |
 
 The path to implementing this is:
 
-1. `TileDBLayout.for_station()` would need to accept (or derive from `Environment`) an optional S3 root, producing `s3://bucket/net/sta/TileDB/…` URIs when in GEOLAB.
-2. All TileDB array constructors (`TDBShotDataArray`, `TDBKinPositionArray`, etc.) accept `UPath` / `str` already — remote URIs would work as long as TileDB's S3 driver is configured.
-3. `GarposHandler` (or `WorkflowHandler.modeling_run_garpos`) could check `Environment.working_environment()` and raise `NotImplementedError` in LOCAL until the feature is complete.
+1. `StationSession.sfg_catalog` would choose `glue_catalog(...)` from `Environment` in GEOLAB instead of `local_catalog(<root>/Iceberg)`.
+2. `GarposHandler` (or `WorkflowHandler.modeling_run_garpos`) could check `Environment.working_environment()` and raise `NotImplementedError` in LOCAL until the feature is complete.
 
 ---
 

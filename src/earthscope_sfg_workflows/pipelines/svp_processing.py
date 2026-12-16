@@ -10,8 +10,8 @@ import dataclasses
 from pathlib import Path
 
 from earthscope_sfg_tools.seafloor_site_tools.soundspeed_operations import (
-    CTD_to_svp_v1,
-    CTD_to_svp_v2,
+    ctd_to_svp_v1,
+    ctd_to_svp_v2,
     seabird_to_soundvelocity,
 )
 
@@ -71,7 +71,7 @@ def process_svp_for_scope(
 
     Processing order:
 
-    1. Tries each CTD file with ``CTD_to_svp_v2``, then ``CTD_to_svp_v1``.
+    1. Tries each CTD file with ``ctd_to_svp_v2``, then ``ctd_to_svp_v1``.
     2. If no CTD file yields a valid SVP, tries each Seabird file with
        ``seabird_to_soundvelocity``.
 
@@ -131,7 +131,7 @@ def process_svp_for_scope(
             f"using existing data from earlier campaign {borrowed_campaign} instead."
         )
 
-    ctd_processing_functions = [CTD_to_svp_v2, CTD_to_svp_v1]
+    ctd_processing_functions = [ctd_to_svp_v2, ctd_to_svp_v1]
 
     # Try processing CTD files first
     for ctd_entry in ctd_entries:

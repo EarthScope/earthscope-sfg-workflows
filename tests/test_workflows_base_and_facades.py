@@ -119,11 +119,11 @@ class TestSessionDecorators:
         results = ws.catalog.assets_for(ws.scope)
         assert results == []
 
-    def test_tiledb_layout_available_without_campaign(self):
-        """TileDB is station-scoped — no campaign needed."""
+    def test_campaign_tables_require_campaign(self):
+        """Catalog tables are campaign-scoped: no campaign, no tables."""
         ws = make_session(network="N", station="S")
-        layout = ws.tiledb_layout
-        assert layout is not None
+        with pytest.raises(ValueError, match="campaign"):
+            ws.campaign_tables()
 
     def test_station_dir_available_without_campaign(self):
         ws = make_session(network="N", station="S")

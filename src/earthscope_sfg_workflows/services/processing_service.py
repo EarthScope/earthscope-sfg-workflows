@@ -78,6 +78,14 @@ class ProcessingService:
         self._sv3_pipeline: SV3Pipeline | None = None
         self._qc_pipeline: QCPipeline | None = None
 
+    def _stale(self, pipeline: SV3Pipeline | QCPipeline) -> bool:
+        """Whether *pipeline* was built for another campaign than the session's.
+
+        A pipeline holds its campaign's layout and tables, so a cached one
+        must not be reused after :meth:`StationSession.set_campaign`.
+        """
+        return pipeline.tables.scope.campaign != self._s.scope.campaign
+
     def _ensure_log_dir(self) -> None:
         """Route all loggers to the active campaign's logs directory, if set.
 
@@ -125,13 +133,13 @@ class ProcessingService:
                 secondary_config = secondary_config.model_dump()
             merged = validate_and_merge_config(base_class=merged, override_config=secondary_config)
 
-        if self._sv3_pipeline is None:
+        if self._sv3_pipeline is None or self._stale(self._sv3_pipeline):
             self._sv3_pipeline = SV3Pipeline(
                 catalog=self._s._catalog,
                 scope=self._s.scope,
                 config=merged,
                 campaign_layout=self._s.campaign_layout,
-                tiledb_layout=self._s.tiledb_layout,
+                tables=self._s.campaign_tables("DFOP00"),
             )
         else:
             self._sv3_pipeline.config = merged
@@ -217,13 +225,13 @@ class ProcessingService:
                 secondary_config = secondary_config.model_dump()
             merged = validate_and_merge_config(base_class=merged, override_config=secondary_config)
 
-        if self._qc_pipeline is None:
+        if self._qc_pipeline is None or self._stale(self._qc_pipeline):
             self._qc_pipeline = QCPipeline(
                 catalog=self._s._catalog,
                 scope=self._s.scope,
                 config=merged,
                 campaign_layout=self._s.campaign_layout,
-                tiledb_layout=self._s.tiledb_layout,
+                tables=self._s.campaign_tables("QCPIN"),
             )
         else:
             self._qc_pipeline.config = merged
@@ -303,11 +311,6 @@ class ProcessingService:
         """
         self._ensure_log_dir()
         from earthscope_sfg_tools.datamodels.metadata import Survey
-        from earthscope_sfg_tools.tiledb_integration import (
-            TDBIMUPositionArray,
-            TDBKinPositionArray,
-            TDBShotDataArray,
-        )
 
         if self._s.site is None:
             raise ValueError(
@@ -317,10 +320,8 @@ class ProcessingService:
         if campaign_meta is None:
             raise ValueError("Campaign metadata must be loaded before parse_surveys")
 
-        tiledb = self._s.tiledb_layout
         campaign = self._s.ensure_campaign()
-
-        shotDataTDB = TDBShotDataArray(tiledb.shotdata)
+        tables = self._s.campaign_tables()
 
         with open(campaign.metadata_file, "w") as f:
             json.dump(campaign_meta.model_dump(mode="json"), f, indent=4)
@@ -339,7 +340,7 @@ class ProcessingService:
             shotdata_dest = survey_root / shotdata_file_name
 
             if not shotdata_dest.exists() or shotdata_dest.stat().st_size == 0 or override:
-                df = shotDataTDB.read_df(start=survey.start, end=survey.end)
+                df = tables.shotdata.read_df(start=survey.start, end=survey.end)
                 if df.empty:
                     logger.warning(
                         f"No shot data found for survey {survey.id} from "
@@ -352,8 +353,7 @@ class ProcessingService:
                 kin_name = f"{survey.id}_{survey.type.value}_kinpositiondata.csv".replace(" ", "")
                 kin_dest = survey_root / kin_name
                 if not kin_dest.exists() or kin_dest.stat().st_size == 0 or override:
-                    kin_tdb = TDBKinPositionArray(tiledb.kin_position)
-                    kin_df = kin_tdb.read_df(start=survey.start, end=survey.end)
+                    kin_df = tables.kin_position.read_df(start=survey.start, end=survey.end)
                     if kin_df.empty:
                         logger.warning(f"No kinposition data found for survey {survey.id}")
                     else:
@@ -362,8 +362,7 @@ class ProcessingService:
                 imu_name = f"{survey.id}_{survey.type.value}_imupositiondata.csv".replace(" ", "")
                 imu_dest = survey_root / imu_name
                 if not imu_dest.exists() or imu_dest.stat().st_size == 0 or override:
-                    imu_tdb = TDBIMUPositionArray(tiledb.imu_position)
-                    imu_df = imu_tdb.read_df(start=survey.start, end=survey.end)
+                    imu_df = tables.imu_position.read_df(start=survey.start, end=survey.end)
                     if imu_df.empty:
                         logger.warning(f"No imuposition data found for survey {survey.id}")
                     else:

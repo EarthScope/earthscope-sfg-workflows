@@ -15,14 +15,12 @@ pixi install
 Configured environments:
 
 - `default`
-- `tiledb`
 - `geolab`
 
 Examples:
 
 ```bash
 pixi shell
-pixi shell -e tiledb
 pixi shell -e geolab
 ```
 

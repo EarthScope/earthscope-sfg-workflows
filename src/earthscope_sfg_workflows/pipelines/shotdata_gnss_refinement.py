@@ -6,21 +6,9 @@ import time
 import numpy as np
 import pandas as pd
 import pymap3d
-from earthscope_sfg_tools.datamodels.observationdata import (
-    IMUPositionDataFrame,
-    KinPositionDataFrame,
-)
-
-# Local imports
-from earthscope_sfg_tools.tiledb_integration import (
-    TDBIMUPositionArray,
-    TDBKinPositionArray,
-    TDBShotDataArray,
-)
 from gnatss import constants
 from gnatss.ops.kalman import run_filter_simulation
 from numpy import datetime64
-from pandera.typing import DataFrame
 from scipy.stats import zscore
 from sklearn.gaussian_process import GaussianProcessRegressor
 from sklearn.gaussian_process.kernels import RBF
@@ -28,6 +16,11 @@ from sklearn.kernel_ridge import KernelRidge
 from sklearn.neighbors import KDTree, RadiusNeighborsRegressor
 from sklearn.preprocessing import StandardScaler
 
+from earthscope_sfg_workflows.data_mgmt.iceberg import (
+    IMUPositionTable,
+    KinPositionTable,
+    ShotDataTable,
+)
 from earthscope_sfg_workflows.logging import ProcessLogger as logger
 
 MEDIAN_EAST_POSITION = 0
@@ -36,7 +29,7 @@ MEDIAN_UP_POSITION = 0
 
 
 def prepare_positions_data(
-    positions_data: DataFrame[IMUPositionDataFrame],
+    positions_data: pd.DataFrame,
 ) -> pd.DataFrame:
     """Prepares IMU positions data for Kalman filtering.
 
@@ -102,7 +95,7 @@ def prepare_positions_data(
 
 
 def prepare_kinematic_data(
-    kin_positions: DataFrame[KinPositionDataFrame],
+    kin_positions: pd.DataFrame,
 ) -> pd.DataFrame:
     """Prepares kinematic GPS data for Kalman filtering.
 
@@ -192,8 +185,8 @@ def prepare_kinematic_data(
 
 
 def combine_data(
-    imu_position_data: DataFrame[IMUPositionDataFrame],
-    ppp_position_data: DataFrame[KinPositionDataFrame],
+    imu_position_data: pd.DataFrame,
+    ppp_position_data: pd.DataFrame,
 ) -> pd.DataFrame:
     """Combines IMU position and PPP position data into a single DataFrame.
 
@@ -590,13 +583,13 @@ def main(
 
 
 def merge_shotdata_kinposition(
-    shotdata_pre: TDBShotDataArray,
-    shotdata: TDBShotDataArray,
-    kin_position: TDBKinPositionArray,
-    position_data: TDBIMUPositionArray,
+    shotdata_pre: ShotDataTable,
+    shotdata: ShotDataTable,
+    kin_position: KinPositionTable,
+    position_data: IMUPositionTable,
     dates: list[datetime64],
     filter_radius: float = 5000,
-) -> TDBShotDataArray:
+) -> None:
     """Merge the shotdata and kin_position data.
 
     Parameters
@@ -604,20 +597,15 @@ def merge_shotdata_kinposition(
     shotdata_pre
         The DFOP00 data.
     shotdata
-        The shotdata array to write to.
+        The shotdata dataset to write to.
     kin_position
-        The TileDB KinPosition array.
+        The kin-position dataset.
     position_data
-        The TileDB IMU position array.
+        The IMU-position dataset.
     dates
         The dates to merge.
     filter_radius
         Radius for spatial outlier filtering in meters, by default 5000.
-
-    Returns
-    -------
-    TDBShotDataArray
-        The updated shotdata array.
     """
 
     logger.info("Merging shotdata and kin_position data")
@@ -655,9 +643,9 @@ def merge_shotdata_kinposition(
 
 
 def merge_shotdata_qc(
-    shotdata_pre: TDBShotDataArray,
-    shotdata: TDBShotDataArray,
-    kin_position: TDBKinPositionArray,
+    shotdata_pre: ShotDataTable,
+    shotdata: ShotDataTable,
+    kin_position: KinPositionTable,
     dates: list[datetime64],
 ) -> None:
     """Merge the shotdata and kin_position data for QC purposes.
@@ -667,16 +655,16 @@ def merge_shotdata_qc(
     shotdata_pre
         The DFOP00 data.
     shotdata
-        The shotdata array to write to.
+        The shotdata dataset to write to.
     kin_position
-        The TileDB KinPosition array.
+        The kin-position dataset.
     dates
         The dates to merge.
 
     Returns
     -------
     None
-        This function writes the updated shotdata to the provided TDBShotDataArray.
+        This function writes the updated shotdata to the provided ShotDataTable.
     """
 
     logger.info("Merging shotdata and kin_position data for QC")
@@ -956,13 +944,13 @@ def interpolate_enu_radius_regression(
 
 
 def merge_shotdata_kinposition_radius_regression(
-    shotdata_pre: TDBShotDataArray,
-    shotdata: TDBShotDataArray,
-    kin_position: TDBKinPositionArray,
+    shotdata_pre: ShotDataTable,
+    shotdata: ShotDataTable,
+    kin_position: KinPositionTable,
     dates: list[datetime64],
     lengthscale: float = 0.1,
     plot: bool = False,
-) -> TDBShotDataArray:
+) -> None:
     """Merge the shotdata and kin_position data.
 
     Parameters
@@ -970,20 +958,15 @@ def merge_shotdata_kinposition_radius_regression(
     shotdata_pre
         The DFOP00 data.
     shotdata
-        The shotdata array to write to.
+        The shotdata dataset to write to.
     kin_position
-        The TileDB KinPosition array.
+        The kin-position dataset.
     dates
         The dates to merge.
     lengthscale
         The length scale for the kernel, by default 0.1.
     plot
         Plot the interpolated values, by default False.
-
-    Returns
-    -------
-    TDBShotDataArray
-        The updated shotdata array.
     """
 
     logger.info("Merging shotdata and kin_position data")

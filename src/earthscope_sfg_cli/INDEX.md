@@ -22,17 +22,14 @@ Settings for Novatel raw-file processing (`novatel_config`).
 
 ## RinexConfig
 
-Settings for RINEX generation/decimation from TileDB GNSS data
+Settings for RINEX generation/decimation from the catalog's GNSS observations
 (`rinex_config`).
 
 | Field              | Type            | Default    | Description                                                                    |
 | ------------------ | --------------- | ---------- | ------------------------------------------------------------------------------ |
 | `override`         | `bool`          | `false`    | If `true`, existing RINEX files will be replaced.                              |
 | `n_processes`      | `int`           | CPU count  | Number of parallel processes for RINEX generation.                             |
-| `time_interval`    | `int` \| `null` | `1`        | Time interval in hours for RINEX file pagination. Higher values (max `24`) are faster but consume more memory. |
-| `processing_year`  | `int` \| `null` | `-1`       | Calendar year to generate RINEX files from the TileDB array. `-1` reads the year from the first four digits of the campaign name. |
 | `modulo_millis`    | `int`           | `0`        | Decimation modulo in milliseconds (see note below). `0` disables decimation.   |
-| `use_secondary`    | `bool`          | `false`    | If `true`, uses secondary GNSS observation data.                               |
 
 > **`modulo_millis` note**: Only epochs where `epoch_time_ms % modulo_millis == 0`
 > are kept; Loss-of-Lock Indicators from skipped epochs are propagated to the

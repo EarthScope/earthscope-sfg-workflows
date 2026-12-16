@@ -161,7 +161,7 @@ unset fields inherit from `globalConfig`.
 {
   "type": "preprocessing",
   "config": {
-    "rinex_config": { "override": true, "time_interval": 24, "modulo_millis": 1000 },
+    "rinex_config": { "override": true, "modulo_millis": 1000 },
     "pride_config": { "sample_frequency": 1 }
   }
 }
@@ -173,7 +173,6 @@ type: "preprocessing"
 config:
   rinex_config:
     override: true
-    time_interval: 24
     modulo_millis: 1000   # decimate to 1 Hz
   pride_config:
     sample_frequency: 1
@@ -249,7 +248,7 @@ See [INDEX.md](INDEX.md#garpos-config) for per-field documentation.
         {
           "type": "preprocessing",
           "config": {
-            "rinex_config": { "override": true, "time_interval": 24 },
+            "rinex_config": { "override": true },
             "pride_config": { "sample_frequency": 1 }
           }
         }
@@ -274,7 +273,6 @@ operations:
         config:
           rinex_config:
             override: true
-            time_interval: 24
           pride_config:
             sample_frequency: 1
 globalConfig: {}

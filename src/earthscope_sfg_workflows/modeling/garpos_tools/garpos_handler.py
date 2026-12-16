@@ -18,10 +18,8 @@ from matplotlib.colors import Normalize
 sns.set_theme(style="whitegrid")
 
 from earthscope_sfg_tools.datamodels.metadata import Survey
-from earthscope_sfg_tools.tiledb_integration import (
-    TDBShotDataArray,
-)
 
+from earthscope_sfg_workflows.data_mgmt.iceberg import ShotDataTable
 from earthscope_sfg_workflows.logging import GarposLogger as logger
 from earthscope_sfg_workflows.utils.model_update import validate_and_merge_config
 from earthscope_sfg_workflows.workflows.session import StationSession
@@ -98,9 +96,9 @@ class GarposHandler:
         Prepare shotdata for GARPOS processing for the active campaign.
     prepare_single_garpos_survey(survey, custom_filters, overwrite)
         Prepare a single survey for GARPOS processing.
-    get_qc_surveys(shotdatatdb, start, end, survey_id)
+    get_qc_surveys(shotdata, start, end, survey_id)
         Resolve which survey(s) to process for the QC pipeline.
-    parse_surveys_qc(shotdata_uri, override, start, end, survey_id)
+    parse_surveys_qc(shotdata, override, start, end, survey_id)
         Parse QC survey(s) and produce GARPOS input files.
     run_garpos(survey_id, run_id, iterations, override, custom_settings, surveys)
         Run the GARPOS model for specified surveys or all campaign surveys.
@@ -316,7 +314,7 @@ class GarposHandler:
 
         survey_root = self.station_session.survey_dir
         campaign = self.station_session.ensure_campaign()
-        tiledb = self.station_session.tiledb_layout
+        tables = self.station_session.campaign_tables()
 
         shotdata_file_name = f"{survey.id}_{survey.type.value}_shotdata.csv".replace(" ", "")
         shotdata_path = survey_root / shotdata_file_name
@@ -356,7 +354,7 @@ class GarposHandler:
                 survey_type=survey.type,
                 site=site,
                 shot_data=shot_data_raw,
-                kinPostionTDBUri=tiledb.kin_position,
+                kin_position=tables.kin_position,
                 start_time=survey.start.replace(tzinfo=UTC),
                 end_time=survey.end.replace(tzinfo=UTC),
                 custom_filters=custom_filters,
@@ -425,7 +423,7 @@ class GarposHandler:
 
     def get_qc_surveys(
         self,
-        shotdatatdb: TDBShotDataArray,
+        shotdata: ShotDataTable,
         start: datetime | None = None,
         end: datetime | None = None,
         survey_id: str | None = None,
@@ -445,8 +443,8 @@ class GarposHandler:
 
         Parameters
         ----------
-        shotdatatdb : TDBShotDataArray
-            TileDB shot-data array from which unique calendar dates are read
+        shotdata : ShotDataTable
+            Shotdata dataset from which unique calendar dates are read
             (only used for the case-3 fallback).
         start : datetime or None, optional
             Start of an explicit, ad hoc processing window. Must be given
@@ -485,7 +483,7 @@ class GarposHandler:
 
         # No surveys defined in metadata — fall back to the full campaign data window.
         surveys: list[Survey] = []
-        dates: list[np.datetime64] = shotdatatdb.get_unique_dates().tolist()
+        dates: list[np.datetime64] = shotdata.get_unique_dates().tolist()
         if not dates:
             logger.warning("No shotdata dates found to build a QC survey window.")
             return surveys
@@ -524,7 +522,7 @@ class GarposHandler:
 
     def parse_surveys_qc(
         self,
-        shotdata_uri: str | Path,
+        shotdata: ShotDataTable | None = None,
         override: bool = False,
         start: datetime | None = None,
         end: datetime | None = None,
@@ -534,8 +532,9 @@ class GarposHandler:
 
         Parameters
         ----------
-        shotdata_uri : str or Path
-            URI or file-system path to the TileDB shot-data array.
+        shotdata : ShotDataTable or None, optional
+            Refined QC shotdata; by default the active campaign's ``QCPIN``
+            Level 2 shotdata.
         override : bool, optional
             If ``True``, regenerate all intermediate files even when they
             already exist. Default is ``False``.
@@ -557,9 +556,10 @@ class GarposHandler:
         campaign = self.station_session.ensure_campaign()
 
         garpos_layouts: list[GARPOSLayout] = []
-        shotDataTDB = TDBShotDataArray(Path(shotdata_uri))
+        if shotdata is None:
+            shotdata = self.station_session.campaign_tables("QCPIN").shotdata
         surveys_to_process: list[Survey] = self.get_qc_surveys(
-            shotDataTDB, start=start, end=end, survey_id=survey_id
+            shotdata, start=start, end=end, survey_id=survey_id
         )
 
         for survey in surveys_to_process:
@@ -570,7 +570,7 @@ class GarposHandler:
             shotdata_dest = survey_dir / shotdata_file_name
 
             if not shotdata_dest.exists() or shotdata_dest.stat().st_size == 0 or override:
-                df = shotDataTDB.read_df(start=survey.start, end=survey.end)
+                df = shotdata.read_df(start=survey.start, end=survey.end)
                 if df.empty:
                     logger.warning(
                         f"No shot data found for survey {survey.id} from "
@@ -943,7 +943,7 @@ class GarposHandler:
 
     def plot_shotdata_replies_per_transponder_qc(
         self,
-        shotdata_uri: str | Path,
+        shotdata: ShotDataTable | None = None,
         savefig: bool = False,
         showfig: bool = True,
         start: datetime | None = None,
@@ -961,9 +961,9 @@ class GarposHandler:
 
         Parameters
         ----------
-        shotdata_uri : str or Path
-            URI or file-system path to the TileDB shot-data array, as passed to
-            `parse_surveys_qc`.
+        shotdata : ShotDataTable or None, optional
+            Refined QC shotdata, as passed to `parse_surveys_qc`; by default
+            the active campaign's ``QCPIN`` Level 2 shotdata.
         savefig : bool, optional
             If ``True``, save the figure as a PNG file in the campaign root.
             Default is ``False``.
@@ -975,8 +975,9 @@ class GarposHandler:
             full-campaign fallback).
         """
         campaign = self.station_session.ensure_campaign()
-        shotDataTDB = TDBShotDataArray(Path(shotdata_uri))
-        surveys = self.get_qc_surveys(shotDataTDB, start=start, end=end, survey_id=survey_id)
+        if shotdata is None:
+            shotdata = self.station_session.campaign_tables("QCPIN").shotdata
+        surveys = self.get_qc_surveys(shotdata, start=start, end=end, survey_id=survey_id)
 
         metadata_time_windows = {}
         shotdata_dfs = {}

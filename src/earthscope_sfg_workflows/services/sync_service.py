@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from pathlib import Path
 from typing import TYPE_CHECKING
 
 from upath import UPath
@@ -138,7 +139,11 @@ class SyncService:
     # ------------------------------------------------------------------
 
     def push_station(self, overwrite: bool = False) -> None:
-        """Upload TileDB arrays for the current station to the remote backend.
+        """Upload the workspace's SFG Iceberg warehouse to the remote backend.
+
+        The warehouse holds every campaign's tables; its SQLite catalog
+        records local file paths, so the remote copy is a mirror to pull back
+        to the same root, not a catalog to query in place.
 
         Parameters
         ----------
@@ -149,10 +154,9 @@ class SyncService:
         if not self._has_remote:
             logger.warning("push_station: no remote configured, skipping.")
             return
-        tiledb = self._s.tiledb_layout()
-        for path in tiledb.all_paths:
-            count = self._push_dir(UPath(path), overwrite=overwrite)
-            logger.info(f"Pushed {count} files from {path}")
+        warehouse = UPath(self._s.sfg_catalog.warehouse)
+        count = self._push_dir(warehouse, overwrite=overwrite)
+        logger.info(f"Pushed {count} files from {warehouse}")
 
     def push_campaign(self, overwrite: bool = False) -> None:
         """Upload SVP, RINEX, and log files for the active campaign to the remote backend.
@@ -177,7 +181,7 @@ class SyncService:
     # ------------------------------------------------------------------
 
     def pull(self, overwrite: bool = False) -> None:
-        """Download TileDB arrays and active campaign files from the remote mirror.
+        """Download the Iceberg warehouse and active campaign files from the remote mirror.
 
         Parameters
         ----------
@@ -188,10 +192,9 @@ class SyncService:
         if not self._has_remote:
             logger.warning("pull: no remote configured, skipping.")
             return
-        tiledb = self._s.tiledb_layout()
-        for path in tiledb.all_paths:
-            count = self._pull_dir(UPath(path), overwrite=overwrite)
-            logger.info(f"Pulled {count} files to {path}")
+        warehouse = UPath(self._s.sfg_catalog.warehouse)
+        count = self._pull_dir(warehouse, overwrite=overwrite)
+        logger.info(f"Pulled {count} files to {warehouse}")
         if self._s.scope.campaign:
             campaign = self._s.ensure_campaign()
             count = self._pull_dir(UPath(campaign.root), overwrite=overwrite)
@@ -202,42 +205,44 @@ class SyncService:
     # ------------------------------------------------------------------
 
     def _compress_rinex(self, rinex_dir: UPath) -> None:
-        """Compress uncompressed RINEX files in *rinex_dir* to CRINEX gz format.
+        """Hatanaka-compress and gzip the uncompressed RINEX files in *rinex_dir*.
 
         Parameters
         ----------
         rinex_dir : UPath
-            Directory to scan for uncompressed RINEX files matching the active
-            station name. Files that are already compressed (``.crx``, ``.gz``,
-            etc.) are skipped.
+            Directory to scan for uncompressed RINEX observation files of the
+            active station (``*.rnx``, or ``*.??o`` short names). Files with a
+            compressed sibling already are skipped.
         """
-        from earthscope_sfg_tools.rinex_tools import crinex_compress
+        from earthscope_sfg_tools.sfg import SfgError
 
         rinex_dir = UPath(rinex_dir)
         if not rinex_dir.exists():
             return
         station_name = self._s.scope.station
+        pending = []
         for rinex_file in rinex_dir.rglob(f"*{station_name}*"):
-            if not rinex_file.is_file():
+            suffix = rinex_file.suffix.lower()
+            if not rinex_file.is_file() or not (
+                suffix == ".rnx" or (len(suffix) == 4 and suffix.endswith("o"))
+            ):
                 continue
-            if ".crx" in rinex_file.suffix:
-                continue
-            if any(ext in rinex_file.suffix for ext in ["S", "d", ".gz"]):
-                continue
-            if rinex_file.suffix.lower() == ".rnx":
-                # RINEX v3/v4 long name: swap the whole extension for the
-                # Hatanaka-compact one (e.g. "..._MO.rnx" -> "..._MO.crx").
-                new_suffix = ".crx"
-            else:
-                # Legacy RINEX v2 short name: swap the trailing "o" for "d"
-                # (e.g. ".26o" -> ".26d").
-                new_suffix = rinex_file.suffix[:-1] + "d"
-            compressed = rinex_file.with_suffix(new_suffix + ".gz")
+            compressed = (
+                rinex_file.with_suffix(".crx.gz")
+                if suffix == ".rnx"
+                else rinex_file.with_suffix(rinex_file.suffix[:-1] + "d.gz")
+            )
             if not compressed.exists():
-                try:
-                    crinex_compress(rinex_file, compressed, gzip=True, logger=logger.logger)
-                except Exception as e:  # noqa: BLE001
-                    logger.error(f"Failed to compress {rinex_file}: {e}")
+                pending.append(Path(rinex_file))
+        if not pending:
+            return
+        try:
+            result = self._s.sfg_catalog.client.convert_rinex(pending, to="crinex", gz=True)
+        except SfgError as e:
+            logger.error(f"Failed to compress RINEX in {rinex_dir}: {e}")
+            return
+        for error in result.errors:
+            logger.error(f"Failed to compress {error.subject}: {error.message}")
 
 
 __all__ = ["SyncService"]

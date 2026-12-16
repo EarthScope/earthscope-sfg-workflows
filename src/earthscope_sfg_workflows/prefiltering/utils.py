@@ -7,6 +7,7 @@ import pandas as pd
 import pymap3d as pm
 from earthscope_sfg_tools.datamodels.metadata import Site, SurveyType
 
+from earthscope_sfg_workflows.data_mgmt.iceberg import KinPositionTable
 from earthscope_sfg_workflows.logging import GarposLogger as logger
 from earthscope_sfg_workflows.utils.model_update import validate_and_merge_config
 
@@ -17,7 +18,7 @@ def filter_shotdata(
     survey_type: str | SurveyType,
     site: Site,
     shot_data: pd.DataFrame,
-    kinPostionTDBUri: str,
+    kin_position: KinPositionTable,
     start_time: datetime,
     end_time: datetime,
     base_config: FilterConfig | None = None,
@@ -34,9 +35,8 @@ def filter_shotdata(
         Site metadata providing the array center coordinates.
     shot_data : pd.DataFrame
         Raw shot data to be filtered.
-    kinPostionTDBUri : str
-        URI of the kinematic-position TileDB array used by the PRIDE residuals
-        filter.
+    kin_position : KinPositionTable
+        PRIDE-PPP positions (with WRMS) used by the PRIDE residuals filter.
     start_time : datetime
         Start of the survey window.
     end_time : datetime
@@ -108,7 +108,7 @@ def filter_shotdata(
     if filter_config.pride_residuals.enabled:
         new_shot_data_df = filter_pride_residuals(
             df=new_shot_data_df,
-            kinPostionTDBUri=kinPostionTDBUri,
+            kin_position=kin_position,
             start_time=start_time.replace(tzinfo=UTC),
             end_time=end_time.replace(tzinfo=UTC),
             max_wrms=filter_config.pride_residuals.max_residual_mm,
@@ -406,7 +406,11 @@ def filter_ping_replies(df, min_replies=3):
 
 
 def filter_pride_residuals(
-    df, kinPostionTDBUri: str, start_time: datetime, end_time: datetime, max_wrms=15
+    df,
+    kin_position: KinPositionTable,
+    start_time: datetime,
+    end_time: datetime,
+    max_wrms=15,
 ):
     """Remove shots that coincide with high PRIDE-PPP WRMS epochs.
 
@@ -414,12 +418,12 @@ def filter_pride_residuals(
     ----------
     df : pd.DataFrame
         Shot data with a ``pingTime`` column containing Unix timestamps.
-    kinPostionTDBUri : str
-        URI of the kinematic-position TileDB array containing PRIDE WRMS data.
+    kin_position : KinPositionTable
+        PRIDE-PPP positions with their WRMS.
     start_time : datetime
-        Start of the time window to read from the TileDB array.
+        Start of the time window to read.
     end_time : datetime
-        End of the time window to read from the TileDB array.
+        End of the time window to read.
     max_wrms : int or float, optional
         Maximum allowable WRMS value in millimetres. Shots within ±1 second
         of epochs that exceed this threshold are removed. Default is ``15``.
@@ -427,15 +431,11 @@ def filter_pride_residuals(
     Returns
     -------
     pd.DataFrame
-        Filtered shot data. Returned unchanged if the TileDB array is empty or
-        lacks a ``wrms`` column.
+        Filtered shot data. Returned unchanged if there are no PRIDE positions
+        in the window or they lack a ``wrms`` column.
     """
 
-    # Convert tileDB array to dataframe
-    from earthscope_sfg_tools.tiledb_integration import TDBKinPositionArray
-
-    pride_data = TDBKinPositionArray(kinPostionTDBUri)
-    ppp_df = pride_data.read_df(start=start_time, end=end_time)
+    ppp_df = kin_position.read_df(start=start_time, end=end_time)
     if ppp_df.empty:
         logger.error("No Pride PPP data found, skipping residual filter")
         return df

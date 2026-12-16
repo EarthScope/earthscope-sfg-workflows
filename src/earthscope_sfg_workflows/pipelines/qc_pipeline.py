@@ -1,45 +1,29 @@
 """QC pipeline: processes Sonardyne QC PIN files through PRIDE-PPP to refined shotdata."""
 
 # External Imports
-import concurrent.futures
 import datetime
-import json
-import os
 import shutil
 import tempfile
 import threading
-from collections import deque
 from collections.abc import Callable
 from dataclasses import replace
-from functools import partial, wraps
+from functools import wraps
 from pathlib import Path
 
-import numpy as np
-
-# Local Imports
-from earthscope_sfg_tools.novatel_tools.rangea_parser import (
-    extract_rangea_strings_from_qcpin,
-)
-from earthscope_sfg_tools.novatel_tools.utils import get_metadata, get_metadatav2
-from earthscope_sfg_tools.sonardyne_tools.sv3_qc_operations import qcjson_to_shotdata
-from earthscope_sfg_tools.tiledb_integration import (
-    TDBGNSSObsArray,
-    TDBKinPositionArray,
-    TDBShotDataArray,
-    tdb2rnx,
-)
-from pride_ppp import PrideProcessor, ProcessingMode, kin_to_kin_position_df, rinex_get_time_range
+from earthscope_sfg_tools.sfg import RinexMetadata, SfgError
+from pride_ppp import PrideProcessor, ProcessingMode, rinex_get_time_range
 from rich.progress import track
 
 from earthscope_sfg_workflows.logging import ProcessLogger
 
+from ..data_mgmt.iceberg import CampaignTables
+from ..data_mgmt.iceberg.store import ingested
 from ..data_mgmt.model import (
     RINEX_KINDS,
     AssetEntry,
     AssetKind,
     CampaignLayout,
     SFGScope,
-    TileDBLayout,
     rinex_kind_for_version,
 )
 from ..data_mgmt.ports import AssetCatalogPort
@@ -53,22 +37,14 @@ from .exceptions import (
     NoSVPFound,
 )
 from .shotdata_gnss_refinement import merge_shotdata_qc
+from .sv3_pipeline import kin_entries_to_ingest
 from .svp_processing import process_svp_for_scope
-
-# tdb2rnx names observation files differently depending on RinexConfig's RINEX
-# version: short form "STAT####.YYo" for v2, long form "..._MO.rnx" for v3/v4.
-_RINEX_OBS_GLOBS = ("*.??o", "*.rnx")
-
-
-def _find_rinex_files(rinex_dest: Path) -> list[Path]:
-    """Find RINEX observation files written by tdb2rnx, in either v2 or v3/v4 naming."""
-    return sorted(p for pattern in _RINEX_OBS_GLOBS for p in rinex_dest.glob(pattern))
 
 
 def _rinex_content_equal(path_a: Path, path_b: Path) -> bool:
     """Compare two RINEX files, ignoring the "PGM / RUN BY / DATE" header line.
 
-    tdb2rnx stamps that line with the current wall-clock generation time on
+    ``sfg`` stamps that line with the current wall-clock generation time on
     every run, so it always differs between two otherwise byte-identical
     regenerations of the same observation data — a plain file comparison
     would treat every day as "changed" on every rebuild.
@@ -96,105 +72,21 @@ def _pipeline_method(fn):
     return wrapper
 
 
-def process_single_qcpin(
-    entry: AssetEntry,
-    shotdata_df_queue: deque,
-    rangea_string_queue: deque,
-    processed_asset_queue: deque,
-) -> bool:
-    """Parse a single QC PIN file and append results to the shared queues.
-
-    Parameters
-    ----------
-    entry : AssetEntry
-        Catalog entry for the QC PIN file to process.
-    shotdata_df_queue : deque
-        Queue to which the parsed shotdata DataFrame is appended.
-    rangea_string_queue : deque
-        Queue to which extracted RANGEA strings are appended.
-    processed_asset_queue : deque
-        Queue to which the updated (processed) asset entry is appended.
-
-    Returns
-    -------
-    bool
-        ``True`` on success, ``False`` if parsing failed.
-    """
-    try:
-        df = qcjson_to_shotdata(entry.local_path, ProcessLogger.logger)
-        rangea_strings: list[str] = extract_rangea_strings_from_qcpin(entry.local_path)
-        if df is None or df.empty:
-            ProcessLogger.warning(
-                f"No valid shotdata parsed from {entry.local_path.name}, skipping write"
-            )
-            return False
-        entry = replace(entry, is_processed=True)
-        shotdata_df_queue.append(df)
-        rangea_string_queue.extend(rangea_strings)
-        processed_asset_queue.append(entry)
-        return True
-    except Exception as e:  # noqa: BLE001
-        ProcessLogger.error(f"Error processing {entry.local_path}: {e}")
-        return False
-
-
-def rangea_string_epoch(
-    gnss_obs_tdb: TDBGNSSObsArray,
-    rangea_string_queue: deque,
-    stop_event: threading.Event,
-) -> None:
-    """Flush RANGEA string batches from the queue to the GNSS observation TileDB array.
-
-    Intended to be run in a background thread.  Sleeps for 10 seconds between
-    flush cycles.  When *stop_event* is set the loop exits and any remaining
-    strings are written before the function returns.
-
-    Parameters
-    ----------
-    gnss_obs_tdb : TDBGNSSObsArray
-        Open TileDB array for GNSS observations.
-    rangea_string_queue : deque
-        Shared queue populated by :func:`process_single_qcpin`.
-    stop_event : threading.Event
-        Signal used by the main thread to request shutdown.
-
-    Returns
-    -------
-    None
-    """
-    import time as _time
-
-    SLEEP_TIME_SECONDS = 10
-    sleep_time = SLEEP_TIME_SECONDS
-    while not stop_event.is_set():
-        _time.sleep(sleep_time)
-        start_time = _time.time()
-        rangea_string_list = list(rangea_string_queue)
-        rangea_string_queue.clear()
-        if rangea_string_list:
-            gnss_obs_tdb.write_rangea_strings(rangea_string_list, verbose=False)
-        elapsed_time = _time.time() - start_time
-        sleep_time = max(0, SLEEP_TIME_SECONDS - elapsed_time)
-    # Drain any remaining strings after stop signal
-    final_batch = list(rangea_string_queue)
-    if final_batch:
-        gnss_obs_tdb.write_rangea_strings(final_batch, verbose=False)
-
-
 class QCPipeline:
     """Orchestrate the QC data processing pipeline for seafloor geodesy.
 
     This class manages a workflow for processing QC (Quality Control) data
     from Sonardyne equipment, including:
 
-    1. **QC PIN File Processing** — converts QC PIN JSON files to preliminary
-       shotdata and extracts RANGEA logs for GNSS processing.
-    2. **GNSS Data Processing** — writes NOVATEL observations into a TileDB
-       array and generates daily RINEX files from it.
+    1. **QC PIN File Processing** — ingests QC PIN JSON files: their shots
+       become preliminary shotdata and their RANGEA logs GNSS observations
+       (Level 0, ``QCPIN`` streams).
+    2. **GNSS Data Processing** — generates daily RINEX files from those
+       observations.
     3. **Precise Point Positioning** — runs PRIDE-PPPAR to produce kinematic
        (KIN) and residual files.
-    4. **Kinematic Position Processing** — converts KIN files to structured
-       DataFrames stored in a QC-specific TileDB array.
+    4. **Kinematic Position Processing** — ingests KIN files into the Level 1
+       PPP position table.
     5. **Shotdata Refinement** — interpolates high-precision GNSS positions to
        acoustic ping times and writes the refined shotdata.
 
@@ -206,25 +98,19 @@ class QCPipeline:
         Asset catalog for tracking data provenance.
     config : QCPipelineConfig
         Configuration for all pipeline stages.
-    qcShotDataPreTDB : TDBShotDataArray
-        QC preliminary shotdata TileDB array (before position refinement).
-    qcKinPositionTDB : TDBKinPositionArray
-        QC high-precision kinematic position TileDB array.
-    qcShotDataFinalTDB : TDBShotDataArray
-        QC final shotdata TileDB array (after position refinement).
-    qcGnssObsTDB : TDBGNSSObsArray
-        QC GNSS observation TileDB array.
+    tables : CampaignTables
+        The campaign's ``QCPIN`` datasets in the SFG Iceberg catalog.
 
     Methods
     -------
     process_qcpin()
         Process QC PIN files to generate preliminary shotdata and GNSS observations.
     get_rinex_files()
-        Generate and catalog daily RINEX files from the QC GNSS observation array.
+        Generate and catalog daily RINEX files from the QC GNSS observations.
     process_rinex()
         Run PRIDE-PPP on QC RINEX files to generate KIN and residual files.
     process_kin()
-        Process KIN files to generate QC kinematic-position DataFrames.
+        Ingest KIN files into the Level 1 PPP position table.
     update_shotdata()
         Refine QC shotdata with interpolated high-precision kinematic positions.
     process_svp(override=False)
@@ -239,7 +125,7 @@ class QCPipeline:
         scope: SFGScope | None = None,
         config: QCPipelineConfig | None = None,
         campaign_layout: CampaignLayout | None = None,
-        tiledb_layout: TileDBLayout | None = None,
+        tables: CampaignTables | None = None,
         *,
         network: str | None = None,
         station: str | None = None,
@@ -257,8 +143,8 @@ class QCPipeline:
             Pipeline configuration; defaults to :class:`QCPipelineConfig`.
         campaign_layout : CampaignLayout, optional
             Directory layout for the active campaign.
-        tiledb_layout : TileDBLayout, optional
-            URIs for all TileDB arrays used by this pipeline.
+        tables : CampaignTables
+            The campaign's datasets, with ``shot_source="QCPIN"``.
         network : str, optional
             Network name (used when *scope* is not provided).
         station : str, optional
@@ -284,52 +170,30 @@ class QCPipeline:
         self.scope: SFGScope = scope
         self.catalog: AssetCatalogPort = catalog
         self._campaign_layout = campaign_layout
-        self._tiledb_layout = tiledb_layout
-
-        tiledb = tiledb_layout
-        self.qcShotDataPreTDB = TDBShotDataArray(tiledb.qc_shotdata_pre)
-        self.qcShotDataPreTDB.consolidate()
-        self.qcKinPositionTDB = TDBKinPositionArray(tiledb.qc_kin_position)
-        self.qcKinPositionTDB.consolidate()
-        self.qcShotDataFinalTDB = TDBShotDataArray(tiledb.qc_shotdata)
-        self.qcShotDataFinalTDB.consolidate()
-        self.qcGnssObsTDB = TDBGNSSObsArray(tiledb.qc_gnss_obs)
-        self.qcGnssObsTDB.consolidate()
+        if tables is None:
+            raise ValueError("QCPipeline needs the campaign's CampaignTables")
+        self.tables = tables
 
     # ------------------------------------------------------------------
     # Internal helpers
     # ------------------------------------------------------------------
 
-    def _build_rinex_meta(self) -> str:
-        """Write RINEX metadata JSON files for the current campaign if absent.
+    def _build_rinex_meta(self) -> RinexMetadata:
+        """The campaign's RINEX header settings, written to ``rinex_metav2.json`` if absent.
 
-        Returns
-        -------
-        str
-            The configured ``rinex_version`` (e.g. ``"4.02"``) — read back from
-            ``rinex_metav2.json``, whether pre-existing or freshly generated,
-            so callers can derive the correct :class:`AssetKind` even if a
-            user has hand-edited the file to a different version.
+        A hand-edited ``rinex_metav2.json`` is kept, so its ``rinex_version``
+        decides which :class:`AssetKind` the files are cataloged under.
         """
         meta_dir = self._campaign_layout.metadata_dir
         meta_dir.mkdir(parents=True, exist_ok=True)
         rinex_metav2 = meta_dir / "rinex_metav2.json"
-        rinex_metav1 = meta_dir / "rinex_metav1.json"
-
         if rinex_metav2.exists():
-            with open(rinex_metav2) as f:
-                metadata = json.load(f)
+            metadata = RinexMetadata.load(rinex_metav2)
         else:
-            metadata = get_metadatav2(site=self.scope.station)
-            with open(rinex_metav2, "w") as f:
-                json.dump(metadata, f)
-
-        if not rinex_metav1.exists():
-            with open(rinex_metav1, "w") as f:
-                json.dump(get_metadata(site=self.scope.station), f)
-
+            metadata = RinexMetadata.load(site=self.scope.station)
+            metadata.write(rinex_metav2)
         self.config.rinex_config.settings_path = rinex_metav2
-        return metadata["rinex_version"]
+        return metadata
 
     # ------------------------------------------------------------------
     # Pipeline steps
@@ -337,7 +201,12 @@ class QCPipeline:
 
     @_pipeline_method
     def process_qcpin(self) -> None:
-        """Process QC PIN files to generate preliminary shotdata and GNSS observations.
+        """Ingest new QC PIN files into the Level 0 tables.
+
+        ``sfg ingest`` writes each file's shots to
+        ``gnssa_l0.gnssa_community_standard`` and its RANGEA logs to
+        ``gnss_observations`` (``QCPIN`` streams); files already ingested are
+        skipped unless ``config.qcpin_config.override``.
 
         Raises
         ------
@@ -351,6 +220,7 @@ class QCPipeline:
             kind=AssetKind.QCPIN,
             override=self.config.qcpin_config.override,
         )
+        qcpin_entries = [e for e in qcpin_entries if e.local_path is not None]
         if not qcpin_entries:
             msg = (
                 f"No QCPIN Files Found for {self.scope.network} "
@@ -359,72 +229,30 @@ class QCPipeline:
             ProcessLogger.error(msg)
             raise NoQCPinFound(msg)
 
-        import pandas as pd
-
-        ProcessLogger.info(f"Found {len(qcpin_entries)} QCPIN Files")
-        count = 0
-        shotdata_df_queue: deque = deque()
-        rangea_string_queue: deque = deque()
-        processed_asset_queue: deque = deque()
-        process_func_partial = partial(
-            process_single_qcpin,
-            shotdata_df_queue=shotdata_df_queue,
-            rangea_string_queue=rangea_string_queue,
-            processed_asset_queue=processed_asset_queue,
+        ProcessLogger.info(f"Ingesting {len(qcpin_entries)} QCPIN Files")
+        try:
+            result = self.tables.ingest_raw(
+                [e.local_path for e in qcpin_entries],
+                workers=self.config.qcpin_config.n_processes,
+            )
+        except SfgError as e:
+            ProcessLogger.error(f"Error ingesting QCPIN files: {e}")
+            return
+        ok = ingested(result)
+        marked = self.catalog.mark_processed_bulk(
+            [e.id for e in qcpin_entries if e.id is not None and str(e.local_path) in ok]
         )
-        stop_event = threading.Event()
-        second_step = threading.Thread(
-            target=rangea_string_epoch,
-            args=(self.qcGnssObsTDB, rangea_string_queue, stop_event),
-        )
-        second_step.start()
-        with concurrent.futures.ThreadPoolExecutor(max_workers=50) as executor:
-            futures = [executor.submit(process_func_partial, entry) for entry in qcpin_entries]
-            for future in track(
-                concurrent.futures.as_completed(futures),
-                total=len(qcpin_entries),
-                description="Processing QCPIN files",
-            ):
-                if future.result():
-                    count += 1
-
-        stop_event.set()
-        second_step.join()
-
-        # Batch-write all collected shotdata DataFrames in chunks to minimise
-        # TileDB fragment count (one write per chunk instead of one per file).
-        _BATCH_SIZE = 500
-        batch: list = []
-        writes = 0
-        for df in shotdata_df_queue:
-            batch.append(df)
-            if len(batch) >= _BATCH_SIZE:
-                self.qcShotDataPreTDB.write_df(pd.concat(batch, ignore_index=True))
-                batch = []
-                writes += 1
-        if batch:
-            self.qcShotDataPreTDB.write_df(pd.concat(batch, ignore_index=True))
-            writes += 1
-
-        # Bulk-mark all successfully processed entries in the main thread.
-        processed_ids = [e.id for e in processed_asset_queue if e.id is not None]
-        marked = self.catalog.mark_processed_bulk(processed_ids)
         ProcessLogger.info(
-            f"Processed {count} out of {len(qcpin_entries)} QCPIN Files "
-            f"({marked} catalog entries marked, {writes} TileDB writes)"
+            f"Ingested {len(ok)} out of {len(qcpin_entries)} QCPIN Files "
+            f"({marked} catalog entries marked, {sum(st.rows for st in result.streams)} rows)"
         )
-
-        # Consolidate fragments accumulated during batch writes.
-        ProcessLogger.info("Consolidating qc_shotdata_pre TileDB array...")
-        self.qcShotDataPreTDB.consolidate()
 
     @_pipeline_method
     def get_rinex_files(self) -> None:
-        """Generate and catalog daily RINEX files from the QC GNSS observation TileDB array.
+        """Generate and catalog daily RINEX files from the campaign's QC GNSS observations.
 
-        ``tdb2rnx`` only supports whole-year regeneration — there's no way to
-        ask it to rebuild a single day — so every call regenerates every
-        day's file into a staging directory first. Each freshly-generated
+        Every call regenerates every day's file into a staging directory
+        first. Each freshly-generated
         file is then content-compared (byte-for-byte) against the existing
         file for that same day, matched by the day the RINEX header actually
         covers rather than by filename, since a day's filename can shift
@@ -443,27 +271,19 @@ class QCPipeline:
         Raises
         ------
         NoRinexBuilt
-            If ``tdb2rnx`` produces no RINEX files or exits with a non-zero
-            return code.
+            If no RINEX files are written.
         """
         rinex_cfg: RinexConfig = self.config.rinex_config
         rinex_dest = self._campaign_layout.qc / "rinex"
         rinex_dest.mkdir(parents=True, exist_ok=True)
 
-        year = (
-            rinex_cfg.processing_year
-            if rinex_cfg.processing_year != -1
-            else int(self.scope.campaign.split("_")[0])
-        )
-        gnss_uri = self.qcGnssObsTDB.uri
-
         ProcessLogger.info(
             f"Generating QC RINEX files for {self.scope.network} "
-            f"{self.scope.station} {year}. This may take a few minutes..."
+            f"{self.scope.station} {self.scope.campaign}. This may take a few minutes..."
         )
 
-        rinex_version = self._build_rinex_meta()
-        rinex_kind = rinex_kind_for_version(rinex_version)
+        metadata = self._build_rinex_meta()
+        rinex_kind = rinex_kind_for_version(metadata.rinex_version)
 
         existing_by_day: dict[datetime.date, AssetEntry] = {
             e.timestamp_data_start.date(): e
@@ -479,29 +299,13 @@ class QCPipeline:
         try:
             with tempfile.TemporaryDirectory(dir=rinex_dest) as staging:
                 staging_dir = Path(staging)
-                old_cwd = Path.cwd()
-                try:
-                    os.chdir(staging_dir)
-                    result = tdb2rnx(
-                        tdb_path=str(gnss_uri),
-                        settings_file=str(rinex_cfg.settings_path),
-                        time_interval=rinex_cfg.time_interval,
-                        processing_year=year,
-                        modulo_millis=rinex_cfg.modulo_millis,
-                        logger=ProcessLogger.logger,
-                    )
-                finally:
-                    os.chdir(old_cwd)
-
-                if result.returncode != 0:
-                    raise NoRinexBuilt(f"tdb2rnx exited with code {result.returncode}")
-
-                staged_paths = _find_rinex_files(staging_dir)
-
+                staged_paths = self.tables.export_rinex(
+                    staging_dir, metadata, modulo_ms=rinex_cfg.modulo_millis
+                )
                 if not staged_paths:
                     ProcessLogger.warning(
                         f"No QC RINEX files generated for "
-                        f"{self.scope.network} {self.scope.station} {year}."
+                        f"{self.scope.network} {self.scope.station} {self.scope.campaign}."
                     )
                     raise NoRinexBuilt("No QC RINEX files were built.")
 
@@ -537,6 +341,9 @@ class QCPipeline:
 
                     final_path = rinex_dest / staged_path.name
                     shutil.move(str(staged_path), str(final_path))
+                    report = staged_path.with_name(staged_path.name + ".qc.json")
+                    if report.exists():
+                        shutil.move(str(report), str(rinex_dest / report.name))
                     entry = AssetEntry(
                         kind=rinex_kind,
                         scope=self.scope,
@@ -549,7 +356,7 @@ class QCPipeline:
                     rinex_entries.append(persisted if persisted is not None else entry)
 
             ProcessLogger.info(
-                f"QC RINEX for {self.scope.network} {self.scope.station} {year}: "
+                f"QC RINEX for {self.scope.network} {self.scope.station} {self.scope.campaign}: "
                 f"{changed_count} day(s) changed/new, {unchanged_count} day(s) unchanged "
                 f"({len(rinex_entries)} total)."
             )
@@ -744,24 +551,15 @@ class QCPipeline:
 
     @_pipeline_method
     def process_kin(self) -> None:
-        """Process KIN files to generate QC kinematic-position DataFrames.
+        """Ingest PRIDE KIN files into the Level 1 PPP position table.
 
         Raises
         ------
         NoKinFound
             If no KIN files are found for the active campaign in the catalog.
         """
-        ProcessLogger.info(
-            f"Looking for KIN files to process for {self.scope.network} "
-            f"{self.scope.station} {self.scope.campaign}"
-        )
-
-        kin_entries: list[AssetEntry] = self.catalog.assets_to_process(
-            network=self.scope.network,
-            station=self.scope.station,
-            campaign=self.scope.campaign,
-            kind=AssetKind.KIN,
-            override=self.config.kin_config.override,
+        kin_entries = kin_entries_to_ingest(
+            self.catalog, self.scope, self.tables, self.config.kin_config.override
         )
         if not kin_entries:
             msg = (
@@ -772,100 +570,42 @@ class QCPipeline:
             ProcessLogger.info(msg)
             raise NoKinFound(msg)
 
-        ProcessLogger.info(f"Found {len(kin_entries)} KIN files to process")
-
-        processed_count = 0
-        for entry in track(kin_entries, description="Processing QC KIN files"):
-            try:
-                df = kin_to_kin_position_df(entry.local_path)
-                if df is not None:
-                    # PRIDE outputs 0-360 longitudes; schema requires -180 to 180.
-                    if "longitude" in df.columns:
-                        df["longitude"] = df["longitude"].where(
-                            df["longitude"] <= 180, df["longitude"] - 360
-                        )
-                    self.qcKinPositionTDB.write_df(df)
-                    processed_count += 1
-                    self.catalog.update(replace(entry, is_processed=True))
-            except Exception as e:  # noqa: BLE001
-                ProcessLogger.error(f"Error processing {entry.local_path}: {e}")
-
-        ProcessLogger.info(
-            f"Generated {processed_count} QC KinPosition dataframes from {len(kin_entries)} KIN files"
-        )
-
-    def _campaign_rinex_date_range(self) -> tuple[np.datetime64, np.datetime64] | None:
-        """Return the (min, max) day-granularity date range of this campaign's RINEX files.
-
-        The shotdata/kin-position TileDB arrays are shared across every campaign ever
-        run at this station (``TileDBLayout.for_station``), so a raw date intersection
-        between them spans the station's whole history, not just the active campaign.
-        RINEX assets, unlike the TileDB arrays, are cataloged per campaign, so their
-        date bounds are used to scope the merge back down to the active campaign.
-
-        Returns
-        -------
-        tuple[np.datetime64, np.datetime64] or None
-            ``(min, max)`` dates, or ``None`` if no dated RINEX assets are cataloged
-            for the active campaign yet.
-        """
-        rinex_entries = [
-            e
-            for e in self.catalog.assets_for(
-                network=self.scope.network,
-                station=self.scope.station,
-                campaign=self.scope.campaign,
-            )
-            if e.kind in RINEX_KINDS
-            and e.timestamp_data_start is not None
-            and e.timestamp_data_end is not None
-        ]
-        if not rinex_entries:
-            return None
-        starts = [e.timestamp_data_start.replace(tzinfo=None) for e in rinex_entries]
-        ends = [e.timestamp_data_end.replace(tzinfo=None) for e in rinex_entries]
-        return np.datetime64(min(starts), "D"), np.datetime64(max(ends), "D")
+        ProcessLogger.info(f"Ingesting {len(kin_entries)} QC KIN files")
+        try:
+            result = self.tables.ingest_kin([e.local_path for e in kin_entries])
+        except SfgError as e:
+            ProcessLogger.error(f"Error ingesting KIN files: {e}")
+            return
+        ok = ingested(result)
+        for entry in kin_entries:
+            if str(entry.local_path) in ok:
+                self.catalog.update(replace(entry, is_processed=True))
+        ProcessLogger.info(f"Ingested {len(ok)} of {len(kin_entries)} QC KIN files")
 
     @_pipeline_method
     def update_shotdata(self) -> None:
         """Refine QC shotdata with interpolated high-precision kinematic positions.
 
-        Scoped to the active campaign's RINEX date range (see
-        :meth:`_campaign_rinex_date_range`) so it doesn't re-merge other
-        campaigns' dates that happen to share this station's TileDB arrays.
-
         Returns
         -------
         None
-            Returns early without raising if the merge-signature lookup fails,
-            or if the active campaign has no dates to merge.
+            Returns early without raising if shotdata and kin positions share
+            no dates.
         """
         ProcessLogger.info("Updating QC shotdata with interpolated QCKinPosition data")
 
         try:
             merge_signature, dates = get_merge_signature_shotdata(
-                self.qcShotDataPreTDB, self.qcKinPositionTDB
+                self.tables.shotdata_pre, self.tables.kin_position
             )
         except ValueError as e:
             ProcessLogger.error(e)
             return
 
-        campaign_range = self._campaign_rinex_date_range()
-        if campaign_range is not None:
-            start, end = campaign_range
-            dates = [d for d in dates if start <= d <= end]
-            if not dates:
-                ProcessLogger.info(
-                    f"No shotdata/kin_position dates within the {self.scope.campaign} "
-                    "RINEX date range; nothing to refine."
-                )
-                return
-            merge_signature = [str(d) for d in dates]
-
         merge_job = {
             "parent_type": AssetKind.KINPOSITION.value,
-            "child_type": AssetKind.SHOTDATA.value,
-            "parent_ids": merge_signature,
+            "child_type": AssetKind.SFG_L2.value,
+            "parent_ids": [f"QCPIN|{d}" for d in merge_signature],
         }
 
         if (
@@ -874,9 +614,9 @@ class QCPipeline:
         ):
             dates.append(dates[-1] + datetime.timedelta(days=1))
             merge_shotdata_qc(
-                shotdata_pre=self.qcShotDataPreTDB,
-                shotdata=self.qcShotDataFinalTDB,
-                kin_position=self.qcKinPositionTDB,
+                shotdata_pre=self.tables.shotdata_pre,
+                shotdata=self.tables.shotdata,
+                kin_position=self.tables.kin_position,
                 dates=dates,
             )
             self.catalog.add_merge_job(**merge_job)
@@ -887,7 +627,7 @@ class QCPipeline:
 
         Processing order:
 
-        1. Tries each CTD file with ``CTD_to_svp_v2``, then ``CTD_to_svp_v1``.
+        1. Tries each CTD file with ``ctd_to_svp_v2``, then ``ctd_to_svp_v1``.
         2. If no CTD file yields a valid SVP, tries each Seabird file with
            ``seabird_to_soundvelocity``.
 
@@ -922,9 +662,9 @@ class QCPipeline:
         Steps run in order:
 
         1. :meth:`process_qcpin` — QC PIN files → preliminary shotdata + GNSS obs.
-        2. :meth:`get_rinex_files` — GNSS obs TileDB → daily RINEX files.
+        2. :meth:`get_rinex_files` — QC GNSS observations → daily RINEX files.
         3. :meth:`process_rinex` — RINEX → KIN + residual files via PRIDE-PPP.
-        4. :meth:`process_kin` — KIN files → kinematic-position DataFrames.
+        4. :meth:`process_kin` — KIN files → Level 1 PPP positions.
         5. :meth:`update_shotdata` — merge kinematic positions into final shotdata.
         6. :meth:`process_svp` — CTD/Seabird files → SVP CSV.
 

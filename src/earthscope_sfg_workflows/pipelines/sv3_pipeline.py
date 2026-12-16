@@ -3,29 +3,17 @@
 # stdlib
 import dataclasses
 import datetime
-import json
-import multiprocessing
-import os
+import re
 import threading
 from collections.abc import Callable
-from functools import partial, wraps
+from functools import wraps
 from pathlib import Path
 
 # third-party
-from earthscope_sfg_tools import tiledb_integration as novb_ops
-from earthscope_sfg_tools.novatel_tools.utils import get_metadata, get_metadatav2
-from earthscope_sfg_tools.sonardyne_tools import sv3_operations as sv3_ops
-from earthscope_sfg_tools.tiledb_integration import (
-    TDBIMUPositionArray,
-    TDBKinPositionArray,
-    TDBShotDataArray,
-    rinex_qc,
-    tdb2rnx,
-)
+from earthscope_sfg_tools.sfg import RinexMetadata, SfgError
 from pride_ppp import (
     PrideProcessor,
     ProcessingMode,
-    kin_to_kin_position_df,
     rinex_get_time_range,
 )
 from rich.progress import track
@@ -34,13 +22,14 @@ from earthscope_sfg_workflows.data_mgmt.ports import AssetCatalogPort
 from earthscope_sfg_workflows.logging import ProcessLogger
 
 # local
+from ..data_mgmt.iceberg import CampaignTables
+from ..data_mgmt.iceberg.store import ingested
 from ..data_mgmt.model import (
     RINEX_KINDS,
     AssetEntry,
     AssetKind,
     CampaignLayout,
     SFGScope,
-    TileDBLayout,
     rinex_kind_for_version,
 )
 from ..data_mgmt.utils import get_merge_signature_shotdata
@@ -55,6 +44,48 @@ from .exceptions import (
 )
 from .shotdata_gnss_refinement import merge_shotdata_kinposition
 from .svp_processing import process_svp_for_scope
+
+_KIN_NAME = re.compile(r"kin_(\d{4})(\d{3})_")
+
+
+def _kin_day(entry: AssetEntry) -> datetime.date | None:
+    """The day a KIN file covers: its data start, else its ``kin_YYYYDDD_`` name."""
+    if entry.timestamp_data_start is not None:
+        return entry.timestamp_data_start.date()
+    if (m := _KIN_NAME.match(Path(entry.local_path).name)) is not None:
+        year, doy = map(int, m.groups())
+        return datetime.date(year, 1, 1) + datetime.timedelta(days=doy - 1)
+    return None
+
+
+def kin_entries_to_ingest(
+    catalog: AssetCatalogPort, scope: SFGScope, tables: CampaignTables, override: bool
+) -> list[AssetEntry]:
+    """KIN entries to write into the PPP table.
+
+    The unprocessed ones, plus processed ones whose day has no PPP rows in
+    the catalog (e.g. processed into an earlier store), so the catalog is
+    complete without an override.
+    """
+    pending = catalog.assets_to_process(
+        network=scope.network,
+        station=scope.station,
+        campaign=scope.campaign,
+        kind=AssetKind.KIN,
+        override=override,
+    )
+    if not override:
+        have = {d.astype(object) for d in tables.kin_position.get_unique_dates()}
+        seen = {e.id for e in pending}
+        for entry in catalog.assets_for(
+            network=scope.network,
+            station=scope.station,
+            campaign=scope.campaign,
+            kind=AssetKind.KIN,
+        ):
+            if entry.id not in seen and entry.is_processed and _kin_day(entry) not in have:
+                pending.append(entry)
+    return [e for e in pending if e.local_path is not None and Path(e.local_path).exists()]
 
 
 def _pipeline_method(fn):
@@ -82,11 +113,11 @@ class SV3Pipeline:
 
     **Stage order and data flow** (run via :meth:`run_pipeline` / ``job="all"``)::
 
-        Novatel 770 ──► TileDB GNSS obs ──► RINEX files ──► PRIDE-PPP ──► KIN files
-        Novatel 000 ──► TileDB GNSS obs (secondary) + IMU positions              │
-                                                                                   ▼
-        DFOP00 files ──────────────────────────────────────────► shotdata_pre ──► shotdata_final
-                                                               (acoustic ranges)  (+ positions)
+        Novatel 770 ──► L0 gnss_observations ──► RINEX ──► PRIDE-PPP ──► KIN ──► L1 PPP
+        Novatel 000 ──► L0 gnss_observations (secondary) + inspva/insstdev          │
+                                                                                     ▼
+        DFOP00 files ──► L0 gnssa_community_standard (shotdata_pre) ──► L2 (shotdata_final)
+                                                    (acoustic ranges)    (+ positions)
         CTD / Seabird ──► SVP CSV  (processed independently; no blocking deps)
 
     Each stage checks the asset catalog to avoid redundant work.  Override
@@ -94,18 +125,18 @@ class SV3Pipeline:
 
     **Individual stages** (run via ``job=<name>``)::
 
-        "process_novatel"   → pre_process_novatel()        Novatel → TileDB
-        "build_rinex"       → get_rinex_files()             TileDB GNSS → RINEX
+        "process_novatel"   → pre_process_novatel()        Novatel → L0 tables
+        "build_rinex"       → get_rinex_files()             L0 GNSS obs → RINEX
         "run_pride"         → process_rinex()               RINEX → KIN
-        "process_kinematic" → process_kin()                 KIN → TileDB kinematic positions
+        "process_kinematic" → process_kin()                 KIN → L1 PPP positions
         "process_dfop00"    → process_dfop00()              DFOP00 → preliminary shotdata
         "refine_shotdata"   → update_shotdata()             merge kin + acoustic → final shotdata
         "process_svp"       → process_svp()                 CTD/Seabird → SVP CSV
         "intermediate"      → run_intermediate_pipeline()   stages 3–7 (skips Novatel + RINEX)
         "all"               → run_pipeline()                stages 1–7 in order
 
-    All catalog reads/writes flow through ``self.catalog``.  TileDB arrays are
-    opened once in ``__init__`` and shared across stage methods.
+    Asset bookkeeping flows through ``self.catalog``; the campaign's data
+    lives in the SFG Iceberg catalog, reached through ``self.tables``.
 
     Attributes
     ----------
@@ -115,31 +146,22 @@ class SV3Pipeline:
         Asset catalog for tracking data provenance.
     config : SV3PipelineConfig
         Configuration for all pipeline stages.
-    shotDataPreTDB : TDBShotDataArray
-        Preliminary shotdata TileDB array (before position refinement).
-    kinPositionTDB : TDBKinPositionArray
-        High-precision kinematic position TileDB array.
-    imuPositionTDB : TDBIMUPositionArray
-        IMU-derived position TileDB array (from Novatel 000 files).
-    shotDataFinalTDB : TDBShotDataArray
-        Final shotdata TileDB array (after position refinement).
-    gnssObsTDBURI : str or Path
-        URI for the primary GNSS observation TileDB array.
-    gnssObsTDB_secondaryURI : str or Path
-        URI for the secondary GNSS observation TileDB array (Novatel 000).
+    tables : CampaignTables
+        The campaign's datasets in the SFG Iceberg catalog (preliminary and
+        final shotdata, PPP and IMU positions, GNSS observations).
 
     Methods
     -------
     pre_process_novatel()
-        Preprocess Novatel 770 and 000 binary files into TileDB arrays.
+        Ingest Novatel 770 and 000 binary files into the Level 0 tables.
     get_rinex_files()
-        Generate and catalog daily RINEX files from the GNSS observation array.
+        Generate and catalog daily RINEX files from the GNSS observations.
     process_rinex()
         Run PRIDE-PPP on RINEX files to generate KIN and residual files.
     process_kin()
-        Process KIN files to generate kinematic-position DataFrames.
+        Ingest KIN files into the Level 1 PPP position table.
     process_dfop00()
-        Process Sonardyne DFOP00 files to generate preliminary shotdata.
+        Ingest Sonardyne DFOP00 files as preliminary shotdata.
     update_shotdata()
         Refine shotdata with interpolated high-precision kinematic positions.
     process_svp(override=False)
@@ -156,7 +178,7 @@ class SV3Pipeline:
         scope: SFGScope | None = None,
         config: SV3PipelineConfig | None = None,
         campaign_layout: CampaignLayout | None = None,
-        tiledb_layout: TileDBLayout | None = None,
+        tables: CampaignTables | None = None,
         *,
         network: str | None = None,
         station: str | None = None,
@@ -174,8 +196,8 @@ class SV3Pipeline:
             Pipeline configuration; defaults to :class:`SV3PipelineConfig`.
         campaign_layout : CampaignLayout, optional
             Directory layout for the active campaign.
-        tiledb_layout : TileDBLayout, optional
-            URIs for all TileDB arrays used by this pipeline.
+        tables : CampaignTables
+            The campaign's datasets in the SFG Iceberg catalog.
         network : str, optional
             Network name (used when *scope* is not provided).
         station : str, optional
@@ -199,42 +221,66 @@ class SV3Pipeline:
         self.scope: SFGScope = scope
         self.catalog: AssetCatalogPort = catalog
         self._campaign_layout = campaign_layout
-        self._tiledb_layout = tiledb_layout
+        if tables is None:
+            raise ValueError("SV3Pipeline needs the campaign's CampaignTables")
+        self.tables = tables
 
-        tiledb = tiledb_layout
-        self.shotDataPreTDB = TDBShotDataArray(tiledb.shotdata_pre)
-        self.shotDataPreTDB.consolidate()
-        self.kinPositionTDB = TDBKinPositionArray(tiledb.kin_position)
-        self.kinPositionTDB.consolidate()
-        self.imuPositionTDB = TDBIMUPositionArray(tiledb.imu_position)
-        self.imuPositionTDB.consolidate()
-        self.shotDataFinalTDB = TDBShotDataArray(tiledb.shotdata)
-        self.shotDataFinalTDB.consolidate()
+    def _ingest(self, kind: AssetKind, override: bool) -> bool:
+        """Ingest the campaign's *kind* files into Level 0, once per file set.
 
-        # Store GNSS URIs for later use
-        self.gnssObsTDBURI = tiledb.gnss_obs
-        self.gnssObsTDB_secondaryURI = tiledb.gnss_obs_secondary
+        Returns
+        -------
+        bool
+            Whether the campaign has any *kind* files.
+        """
+        entries: list[AssetEntry] = self.catalog.assets_for(
+            network=self.scope.network,
+            station=self.scope.station,
+            campaign=self.scope.campaign,
+            kind=kind,
+        )
+        label = f"{kind.value} for {self.scope.network} {self.scope.station} {self.scope.campaign}"
+        if not entries:
+            ProcessLogger.info(f"No {label} files found to ingest")
+            return False
+        merge_signature = {
+            "parent_type": kind.value,
+            "child_type": AssetKind.SFG_L0.value,
+            "parent_ids": [x.id for x in entries],
+        }
+        if not override and self.catalog.is_merge_complete(**merge_signature):
+            ProcessLogger.info(f"{label} already ingested, skipping.")
+            return True
 
-    def _on_rinex_path(self, path: Path) -> None:
-        """Run per-file QC on a freshly generated RINEX file; no-op if not implemented."""
+        ProcessLogger.info(
+            f"Ingesting {len(entries)} {label} files. This may take a few minutes..."
+        )
         try:
-            rinex_qc(path)
-        except NotImplementedError:
-            ProcessLogger.debug("rinex_qc not yet implemented, skipping per-file QC")
+            result = self.tables.ingest_raw([x.local_path for x in entries])
+        except SfgError as e:
+            ProcessLogger.error(f"Error ingesting {label} files: {e}")
+            return True
+        ok = ingested(result)
+        rows = sum(stream.rows for stream in result.streams)
+        ProcessLogger.info(
+            f"Ingested {len(ok)} of {len(entries)} {label} files ({rows} rows) "
+            f"in {result.elapsed_ms / 1000:.1f}s"
+        )
+        if ok:
+            self.catalog.add_merge_job(**merge_signature)
+            self.catalog.mark_processed_bulk(
+                [x.id for x in entries if x.id is not None and str(x.local_path) in ok]
+            )
+        return True
 
     @_pipeline_method
     def pre_process_novatel(self) -> None:
-        """Preprocess Novatel 770 and 000 binary files into TileDB observation arrays.
+        """Ingest Novatel 770 and 000 binary files into the Level 0 tables.
 
-        Processing steps:
-
-        1. **Novatel 770** — extracts GNSS observations into the primary TileDB
-           GNSS observation array via ``novatel_770_2tile``.
-        2. **Novatel 000** — extracts GNSS observations into the secondary array
-           and IMU positions into ``imuPositionTDB`` via ``nov0002tile``.
-
-        Both steps skip work when a completed merge job already exists in the
-        catalog (unless ``config.novatel_config.override`` is ``True``).
+        Novatel 770 files give the primary GNSS observations; Novatel 000
+        files give secondary GNSS observations and the INSPVA/INSSTDEV logs
+        used as IMU positions. Each file set is skipped when a completed merge
+        job already records it (unless ``config.novatel_config.override``).
 
         Raises
         ------
@@ -242,193 +288,40 @@ class SV3Pipeline:
             If neither Novatel 770 nor Novatel 000 files are found for the
             active campaign.
         """
-        found_novatel_770 = False
-        found_novatel_000 = False
-
-        novatel_770_entries: list[AssetEntry] = self.catalog.assets_for(
-            network=self.scope.network,
-            station=self.scope.station,
-            campaign=self.scope.campaign,
-            kind=AssetKind.NOVATEL770,
-        )
-
-        if novatel_770_entries:
-            found_novatel_770 = True
-            ProcessLogger.info(
-                f"Processing {len(novatel_770_entries)} Novatel 770 files for {self.scope.network} {self.scope.station} {self.scope.campaign}. This may take a few minutes..."
-            )
-            merge_signature = {
-                "parent_type": AssetKind.NOVATEL770.value,
-                "child_type": AssetKind.GNSSOBSTDB.value,
-                "parent_ids": [x.id for x in novatel_770_entries],
-            }
-            if self.config.novatel_config.override or not self.catalog.is_merge_complete(
-                **merge_signature
-            ):
-                try:
-                    result = novb_ops.novatel_770_2tile(
-                        files=[x.local_path for x in novatel_770_entries],
-                        gnss_obs_tdb=self.gnssObsTDBURI,
-                        n_procs=self.config.novatel_config.n_processes,
-                        logger=ProcessLogger.logger,
-                    )
-                    if result.returncode != 0:
-                        raise RuntimeError(
-                            f"novatel_770_2tile exited with code {result.returncode}: "
-                            f"{result.stderr}"
-                        )
-
-                    self.catalog.add_merge_job(**merge_signature)
-                    response = f"Added merge job for {len(novatel_770_entries)} Novatel 770 Entries to the catalog"
-                    ProcessLogger.info(response)
-                except Exception as e:  # noqa: BLE001
-                    ProcessLogger.error(f"Error processing Novatel 770 files: {e}")
-
-            else:
-                response = f"Novatel 770 Data Already Processed for {self.scope.network} {self.scope.station} {self.scope.campaign}"
-                ProcessLogger.info(response)
-        else:
-            ProcessLogger.info(
-                f"No Novatel 770 Files Found to Process for {self.scope.network} {self.scope.station} {self.scope.campaign}"
-            )
-
-        ProcessLogger.info(
-            f"Processing Novatel 000 data for {self.scope.network} {self.scope.station} {self.scope.campaign}"
-        )
-        novatel_000_entries: list[AssetEntry] = self.catalog.assets_for(
-            network=self.scope.network,
-            station=self.scope.station,
-            campaign=self.scope.campaign,
-            kind=AssetKind.NOVATEL000,
-        )
-
-        if novatel_000_entries:
-            found_novatel_000 = True
-            merge_signature = {
-                "parent_type": AssetKind.NOVATEL000.value,
-                "child_type": AssetKind.GNSSOBSTDB.value,
-                "parent_ids": [x.id for x in novatel_000_entries],
-            }
-            if self.config.novatel_config.override or not self.catalog.is_merge_complete(
-                **merge_signature
-            ):
-                try:
-                    result = novb_ops.nov0002tile(
-                        files=[x.local_path for x in novatel_000_entries],
-                        gnss_obs_tdb=self.gnssObsTDB_secondaryURI,
-                        position_tdb=self.imuPositionTDB.uri,
-                        n_procs=self.config.novatel_config.n_processes,
-                        logger=ProcessLogger.logger,
-                    )
-                    if result.returncode != 0:
-                        raise RuntimeError(
-                            f"nov0002tile exited with code {result.returncode}: {result.stderr}"
-                        )
-
-                    self.catalog.add_merge_job(**merge_signature)
-                    ProcessLogger.info(
-                        f"Added merge job for {len(novatel_000_entries)} Novatel 000 Entries to the catalog"
-                    )
-                except Exception as e:  # noqa: BLE001
-                    ProcessLogger.error(f"Error processing Novatel 000 files: {e}")
-
-        else:
-            ProcessLogger.info(
-                f"No Novatel 000 Files Found to Process for {self.scope.network} {self.scope.station} {self.scope.campaign}"
-            )
-
-        if not found_novatel_770 and not found_novatel_000:
+        override = self.config.novatel_config.override
+        found_770 = self._ingest(AssetKind.NOVATEL770, override)
+        found_000 = self._ingest(AssetKind.NOVATEL000, override)
+        if not found_770 and not found_000:
             raise NoNovatelFound(
                 f"No Novatel 770 or 000 files found for {self.scope.network} {self.scope.station} {self.scope.campaign}. Cannot proceed with GNSS processing."
             )
 
     @_pipeline_method
     def process_dfop00(self) -> None:
-        """Process Sonardyne DFOP00 files to generate preliminary shotdata.
+        """Ingest Sonardyne DFOP00 files: their shots become preliminary shotdata.
 
-        Steps:
-
-        1. Retrieves all cataloged DFOP00 files for the active campaign.
-        2. Skips if a completed merge job already records this set (idempotency).
-        3. Converts each file to a shotdata DataFrame (acoustic ping-reply
-           sequences) using ``sv3_ops.dfop00_to_shotdata`` in a process pool.
-        4. Writes DataFrames to the preliminary shotdata TileDB array.
-        5. Records a merge job and marks individual entries as processed in the
-           asset catalog.
+        ``sfg ingest`` writes each file's ping-reply sequences to
+        ``gnssa_l0.gnssa_community_standard`` (and its INSPVA/GNSS logs to
+        their own Level 0 tables). Skipped when a completed merge job already
+        records the file set (unless ``config.dfop00_config.override``).
 
         Raises
         ------
         NoDFOP00Found
             If no DFOP00 files are cataloged for the active campaign.
         """
-
-        # 1. Get all catalogued DFOP00 files (not just unprocessed ones).
-        dfop00_entries: list[AssetEntry] = self.catalog.assets_for(
-            network=self.scope.network,
-            station=self.scope.station,
-            campaign=self.scope.campaign,
-            kind=AssetKind.DFOP00,
-        )
-        if not dfop00_entries:
-            response = f"No DFOP00 Files Found to Process for {self.scope.network} {self.scope.station} {self.scope.campaign}"
-            ProcessLogger.error(response)
-            raise NoDFOP00Found(response)
-
-        merge_signature = {
-            "parent_type": AssetKind.DFOP00.value,
-            "child_type": AssetKind.SHOTDATAPRE.value,
-            "parent_ids": [x.id for x in dfop00_entries],
-        }
-
-        # 2. Skip if all files have already been merged into shotdata (idempotency).
-        if not self.config.dfop00_config.override and self.catalog.is_merge_complete(
-            **merge_signature
-        ):
-            ProcessLogger.info(
-                f"DFOP00 data already merged for {self.scope.network} "
-                f"{self.scope.station} {self.scope.campaign}, skipping."
+        if not self._ingest(AssetKind.DFOP00, self.config.dfop00_config.override):
+            raise NoDFOP00Found(
+                f"No DFOP00 Files Found to Process for {self.scope.network} {self.scope.station} {self.scope.campaign}"
             )
-            return
-
-        ProcessLogger.info(f"Found {len(dfop00_entries)} DFOP00 Files to Process")
-        count = 0
-        processed_ids: list[int] = []
-
-        # 3–4. Process files and write to TileDB.
-        _ctx = multiprocessing.get_context("fork")
-        with _ctx.Pool() as pool:
-            _dfop00_to_shotdata = partial(sv3_ops.dfop00_to_shotdata, logger=ProcessLogger.logger)
-            results = pool.imap(_dfop00_to_shotdata, [x.local_path for x in dfop00_entries])
-            for shotdata_df, dfo_entry in track(
-                zip(results, dfop00_entries, strict=False),
-                total=len(dfop00_entries),
-                description="Processing DFOP00 Files",
-            ):
-                if shotdata_df is not None and not shotdata_df.empty:
-                    self.shotDataPreTDB.write_df(shotdata_df)
-                    count += 1
-                    if dfo_entry.id is not None:
-                        processed_ids.append(dfo_entry.id)
-                    ProcessLogger.debug(f" Processed {dfo_entry.local_path}")
-                else:
-                    ProcessLogger.error(f"Failed to Process {dfo_entry.local_path}")
-
-        # 5. Record the merge job and mark individual entries as processed.
-        if count > 0:
-            self.catalog.add_merge_job(**merge_signature)
-            self.catalog.mark_processed_bulk(processed_ids)
-
-        ProcessLogger.info(
-            f"Generated {count} ShotData dataframes From {len(dfop00_entries)} DFOP00 Files"
-        )
 
     @_pipeline_method
     def update_shotdata(self) -> None:
         """Refine shotdata with interpolated high-precision kinematic positions.
 
-        Replaces preliminary GNSS positions in ``shotDataPreTDB`` with
+        Replaces the preliminary GNSS positions of ``tables.shotdata_pre`` with
         PRIDE-PPP kinematic solutions interpolated to each acoustic ping time,
-        writing the result to ``shotDataFinalTDB``.
+        writing the result to ``tables.shotdata`` (Level 2).
 
         Returns
         -------
@@ -441,14 +334,14 @@ class SV3Pipeline:
         # 1. Get the merge signature
         try:
             merge_signature, dates = get_merge_signature_shotdata(
-                self.shotDataPreTDB, self.kinPositionTDB
+                self.tables.shotdata_pre, self.tables.kin_position
             )
         except ValueError as e:
             ProcessLogger.error(e)
             return
         merge_job = {
             "parent_type": AssetKind.KINPOSITION.value,
-            "child_type": AssetKind.SHOTDATA.value,
+            "child_type": AssetKind.SFG_L2.value,
             "parent_ids": merge_signature,
         }
         # 2. Check if processing is needed
@@ -458,10 +351,10 @@ class SV3Pipeline:
         ):
             # 3. Merge shotdata with interpolated kinematic positions
             merge_shotdata_kinposition(
-                shotdata_pre=self.shotDataPreTDB,
-                shotdata=self.shotDataFinalTDB,
-                kin_position=self.kinPositionTDB,
-                position_data=self.imuPositionTDB,
+                shotdata_pre=self.tables.shotdata_pre,
+                shotdata=self.tables.shotdata,
+                kin_position=self.tables.kin_position,
+                position_data=self.tables.imu_position,
                 dates=dates,
             )
             self.catalog.add_merge_job(**merge_job)
@@ -472,7 +365,7 @@ class SV3Pipeline:
 
         Processing order:
 
-        1. Tries each CTD file with ``CTD_to_svp_v2``, then ``CTD_to_svp_v1``.
+        1. Tries each CTD file with ``ctd_to_svp_v2``, then ``ctd_to_svp_v1``.
         2. If no CTD file yields a valid SVP, tries each Seabird file with
            ``seabird_to_soundvelocity``.
 
@@ -498,169 +391,119 @@ class SV3Pipeline:
             override=override,
         )
 
-    def _build_rinex_meta(self) -> str:
-        """Create RINEX metadata JSON files for the current campaign if absent.
+    def _build_rinex_meta(self) -> RinexMetadata:
+        """The campaign's RINEX header settings, written to ``rinex_metav2.json`` if absent.
 
-        Returns
-        -------
-        str
-            The configured ``rinex_version`` (e.g. ``"4.02"``) — read back from
-            ``rinex_metav2.json``, whether pre-existing or freshly generated,
-            so callers can derive the correct :class:`AssetKind` even if a
-            user has hand-edited the file to a different version.
+        A hand-edited ``rinex_metav2.json`` is kept, so its ``rinex_version``
+        decides which :class:`AssetKind` the files are cataloged under.
         """
         meta_dir = self._campaign_layout.metadata_dir
         meta_dir.mkdir(parents=True, exist_ok=True)
         rinex_metav2 = meta_dir / "rinex_metav2.json"
-        rinex_metav1 = meta_dir / "rinex_metav1.json"
-
         if rinex_metav2.exists():
-            with open(rinex_metav2) as f:
-                metadata = json.load(f)
+            metadata = RinexMetadata.load(rinex_metav2)
         else:
-            metadata = get_metadatav2(site=self.scope.station)
-            with open(rinex_metav2, "w") as f:
-                json.dump(metadata, f)
-
-        if not rinex_metav1.exists():
-            with open(rinex_metav1, "w") as f:
-                json.dump(get_metadata(site=self.scope.station), f)
-
+            metadata = RinexMetadata.load(site=self.scope.station)
+            metadata.write(rinex_metav2)
         self.config.rinex_config.settings_path = rinex_metav2
-        return metadata["rinex_version"]
+        return metadata
 
     @_pipeline_method
     def get_rinex_files(self) -> None:
-        """Generate and catalog daily RINEX files from the GNSS observation TileDB array.
+        """Write and catalog daily RINEX files from the campaign's GNSS observations.
 
-        After each file is written :meth:`_on_rinex_path` is called for
-        per-file QC (no-op if ``rinex_qc`` raises ``NotImplementedError``).
+        ``sfg rinex export`` writes one file per GPS day from the Level 0
+        ``gnss_observations`` of :attr:`CampaignTables.gnss_source`, and
+        quality-checks each one (a ``.qc.json`` report beside it, rows in
+        ``gnssa_l1.rinex_qc``).
 
         Raises
         ------
         NoRinexBuilt
-            If ``tdb2rnx`` produces no RINEX files or exits with a non-zero
-            return code.
+            If no RINEX files are written.
         """
-        rinex_version = self._build_rinex_meta()
-        rinex_kind = rinex_kind_for_version(rinex_version)
+        metadata = self._build_rinex_meta()
+        rinex_kind = rinex_kind_for_version(metadata.rinex_version)
         rinex_cfg: RinexConfig = self.config.rinex_config
         rinex_dest = self._campaign_layout.rinex
 
-        year = (
-            rinex_cfg.processing_year
-            if rinex_cfg.processing_year != -1
-            else int(self.scope.campaign.split("_")[0])
-        )
-        gnss_uri = self._tiledb_layout.gnss_obs
-
-        parent_ids = (
-            f"N-{self.scope.network}"
-            f"|ST-{self.scope.station}"
-            f"|SV-{self.scope.campaign}"
-            f"|TDB-{gnss_uri}"
-            f"|YEAR-{year}"
-        )
+        days = self.tables.gnss_days()
         merge_signature = {
-            "parent_type": AssetKind.GNSSOBSTDB.value,
+            "parent_type": AssetKind.SFG_L0.value,
             "child_type": rinex_kind.value,
-            "parent_ids": [parent_ids],
+            "parent_ids": [
+                (
+                    f"N-{self.scope.network}|ST-{self.scope.station}|SV-{self.scope.campaign}"
+                    f"|SRC-{self.tables.gnss_source}|DAYS-{','.join(map(str, days))}"
+                )
+            ],
         }
-
-        if rinex_cfg.override or not self.catalog.is_merge_complete(**merge_signature):
+        if not rinex_cfg.override and self.catalog.is_merge_complete(**merge_signature):
             ProcessLogger.info(
-                f"Generating RINEX files for {self.scope.network} "
-                f"{self.scope.station} {year}. This may take a few minutes..."
+                f"RINEX already generated for {self.scope.network} {self.scope.station} "
+                f"{self.scope.campaign} from {self.tables.gnss_source}, skipping."
             )
-            try:
-                # tdb2rnx writes RINEX files to CWD; run from rinex_dest.
-                # Remove any pre-existing RINEX output so the post-run glob is
-                # clean. Matches both the v3/v4 long name (*.rnx, current
-                # output format) and the legacy v2 short name (*.??o, in case
-                # a directory still has files from before the naming switch).
-                rinex_dest.mkdir(parents=True, exist_ok=True)
-                for _stale in [*rinex_dest.glob("*.rnx"), *rinex_dest.glob("*.??o")]:
-                    _stale.unlink()
-                old_cwd = Path.cwd()
-                try:
-                    os.chdir(rinex_dest)
-                    result = tdb2rnx(
-                        tdb_path=str(gnss_uri),
-                        settings_file=str(rinex_cfg.settings_path),
-                        time_interval=rinex_cfg.time_interval,
-                        processing_year=year,
-                        modulo_millis=rinex_cfg.modulo_millis,
-                        logger=ProcessLogger.logger,
-                    )
-                finally:
-                    os.chdir(old_cwd)
+            return
 
-                if result.returncode != 0:
-                    raise NoRinexBuilt(f"tdb2rnx exited with code {result.returncode}")
+        ProcessLogger.info(
+            f"Generating RINEX files for {self.scope.network} {self.scope.station} "
+            f"{self.scope.campaign} ({len(days)} days). This may take a few minutes..."
+        )
+        try:
+            rinex_paths = self.tables.export_rinex(
+                rinex_dest, metadata, modulo_ms=rinex_cfg.modulo_millis
+            )
+        except SfgError as e:
+            ProcessLogger.error(f"Error generating RINEX files: {e}")
+            raise NoRinexBuilt(f"RINEX generation failed: {e}") from e
+        if not rinex_paths:
+            raise NoRinexBuilt(
+                f"No RINEX files were built for {self.scope.network} {self.scope.station} "
+                f"{self.scope.campaign}."
+            )
 
-                rinex_paths = sorted(rinex_dest.glob("*.rnx"))
-
-                if not rinex_paths:
-                    ProcessLogger.warning(
-                        f"No RINEX files generated for "
-                        f"{self.scope.network} {self.scope.station} {year}."
-                    )
-                    raise NoRinexBuilt("No RINEX files were built.")
-
-                rinex_entries: list[AssetEntry] = []
-                upload_count = 0
-
-                for rinex_path in rinex_paths:
-                    # TODO generate summary qc report and stash it in the directory.
-                    self._on_rinex_path(rinex_path)
-                    start, end = rinex_get_time_range(rinex_path)
-                    entry = AssetEntry(
-                        kind=rinex_kind,
-                        scope=self.scope,
-                        local_path=rinex_path,
-                        timestamp_data_start=start,
-                        timestamp_data_end=end,
-                        timestamp_created=datetime.datetime.now(tz=datetime.UTC),
-                    )
-                    persisted = self.catalog.add(entry)
-                    rinex_entries.append(persisted if persisted is not None else entry)
-                    if persisted is not None:
-                        upload_count += 1
-
-                self.catalog.add_merge_job(**merge_signature)
-
-                ProcessLogger.info(
-                    f"Generated {len(rinex_entries)} RINEX files spanning "
-                    f"{rinex_entries[0].timestamp_data_start} to "
-                    f"{rinex_entries[-1].timestamp_data_end}"
-                )
-                ProcessLogger.debug(
-                    f"Added {upload_count} out of {len(rinex_entries)} RINEX files to the catalog"
-                )
-
-            except NoRinexBuilt:
-                raise
-
-            except NotImplementedError as e:
-                ProcessLogger.warning(f"tdb2rnx not yet available: {e}")
-                raise NoRinexBuilt("tdb2rnx is not yet implemented") from e
-
-            except Exception as e:
-                ProcessLogger.error(f"Error generating RINEX files: {e}")
-                raise NoRinexBuilt(f"RINEX generation failed: {e}") from e
-
-        else:
-            rinex_entries = self.catalog.assets_for(
+        known = {
+            Path(e.local_path): e
+            for e in self.catalog.assets_for(
                 network=self.scope.network,
                 station=self.scope.station,
                 campaign=self.scope.campaign,
                 kind=rinex_kind,
             )
-            ProcessLogger.info(
-                f"RINEX already generated for {self.scope.network} "
-                f"{self.scope.station} {year} — skipping tdb2rnx. "
-                f"Found {len(rinex_entries)} catalog entries."
+            if e.local_path is not None
+        }
+        added = 0
+        for rinex_path in rinex_paths:
+            start, end = rinex_get_time_range(rinex_path)
+            now = datetime.datetime.now(tz=datetime.UTC)
+            if (existing := known.get(rinex_path)) is not None:
+                # Rewritten in place: PRIDE must run on it again.
+                self.catalog.update(
+                    dataclasses.replace(
+                        existing,
+                        is_processed=False,
+                        timestamp_data_start=start,
+                        timestamp_data_end=end,
+                        timestamp_created=now,
+                    )
+                )
+                continue
+            entry = AssetEntry(
+                kind=rinex_kind,
+                scope=self.scope,
+                local_path=rinex_path,
+                timestamp_data_start=start,
+                timestamp_data_end=end,
+                timestamp_created=now,
             )
+            if self.catalog.add(entry) is not None:
+                added += 1
+
+        self.catalog.add_merge_job(**merge_signature)
+        ProcessLogger.info(
+            f"Generated {len(rinex_paths)} RINEX files in {rinex_dest} "
+            f"({added} new catalog entries)"
+        )
 
     @_pipeline_method
     def process_rinex(self) -> None:
@@ -782,32 +625,20 @@ class SV3Pipeline:
 
     @_pipeline_method
     def process_kin(self) -> None:
-        """Process KIN files to generate kinematic-position DataFrames.
+        """Ingest PRIDE KIN files into the Level 1 PPP position table.
 
-        Steps:
-
-        1. Retrieves unprocessed KIN entries from the asset catalog.
-        2. Converts each KIN file to a structured DataFrame via
-           ``kin_to_kin_position_df``.
-        3. Writes the DataFrame to ``kinPositionTDB``.
-        4. Marks each successfully processed file in the asset catalog.
+        Each KIN file (with its ``.res`` residuals beside it) is written to
+        ``gnssa_l1.gnss_antenna_positions_ppp`` under the GNSS stream the
+        RINEX was made from; ingesting a file again replaces its rows. See
+        :func:`kin_entries_to_ingest` for which files are taken.
 
         Raises
         ------
         NoKinFound
             If no KIN files are found for the active campaign in the catalog.
         """
-        ProcessLogger.info(
-            f"Looking for KIN files to process for {self.scope.network} "
-            f"{self.scope.station} {self.scope.campaign}"
-        )
-
-        kin_entries: list[AssetEntry] = self.catalog.assets_to_process(
-            network=self.scope.network,
-            station=self.scope.station,
-            campaign=self.scope.campaign,
-            kind=AssetKind.KIN,
-            override=self.config.kin_config.override,
+        kin_entries = kin_entries_to_ingest(
+            self.catalog, self.scope, self.tables, self.config.kin_config.override
         )
         if not kin_entries:
             msg = (
@@ -818,26 +649,19 @@ class SV3Pipeline:
             ProcessLogger.info(msg)
             raise NoKinFound(msg)
 
-        ProcessLogger.info(f"Found {len(kin_entries)} KIN files to process")
-
-        processed_count = 0
-        for entry in track(kin_entries, description="Processing KIN files"):
-            try:
-                df = kin_to_kin_position_df(entry.local_path)
-                if df is not None:
-                    # PRIDE outputs 0-360 longitudes; schema requires -180 to 180.
-                    if "longitude" in df.columns:
-                        df["longitude"] = df["longitude"].where(
-                            df["longitude"] <= 180, df["longitude"] - 360
-                        )
-                    self.kinPositionTDB.write_df(df)
-                    processed_count += 1
-                    self.catalog.update(dataclasses.replace(entry, is_processed=True))
-            except Exception as e:  # noqa: BLE001
-                ProcessLogger.error(f"Error processing {entry.local_path}: {e}")
-
+        ProcessLogger.info(f"Ingesting {len(kin_entries)} KIN files")
+        try:
+            result = self.tables.ingest_kin([e.local_path for e in kin_entries])
+        except SfgError as e:
+            ProcessLogger.error(f"Error ingesting KIN files: {e}")
+            return
+        ok = ingested(result)
+        for entry in kin_entries:
+            if str(entry.local_path) in ok:
+                self.catalog.update(dataclasses.replace(entry, is_processed=True))
         ProcessLogger.info(
-            f"Generated {processed_count} KinPosition dataframes from {len(kin_entries)} KIN files"
+            f"Ingested {len(ok)} of {len(kin_entries)} KIN files "
+            f"({sum(st.rows for st in result.streams)} positions)"
         )
 
     @_pipeline_method
@@ -846,10 +670,10 @@ class SV3Pipeline:
 
         Steps run in order:
 
-        1. :meth:`pre_process_novatel` — Novatel binary files → TileDB arrays.
-        2. :meth:`get_rinex_files` — GNSS obs TileDB → daily RINEX files.
+        1. :meth:`pre_process_novatel` — Novatel binary files → Level 0 tables.
+        2. :meth:`get_rinex_files` — Level 0 GNSS observations → daily RINEX files.
         3. :meth:`process_rinex` — RINEX → KIN + residual files via PRIDE-PPP.
-        4. :meth:`process_kin` — KIN files → kinematic-position DataFrames.
+        4. :meth:`process_kin` — KIN files → Level 1 PPP positions.
         5. :meth:`process_dfop00` — DFOP00 files → preliminary shotdata.
         6. :meth:`update_shotdata` — merge kinematic positions into final shotdata.
         7. :meth:`process_svp` — CTD/Seabird files → SVP CSV.

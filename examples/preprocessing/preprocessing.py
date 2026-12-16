@@ -26,7 +26,7 @@ def main():
             "override_products_download": False,
             "override": True,
         },
-        "rinex_config": {"n_processes": 5, "time_interval": 24, "override": False},
+        "rinex_config": {"n_processes": 5, "override": False},
     }
 
     NETWORK = "cascadia-gorda"

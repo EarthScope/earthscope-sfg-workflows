@@ -5,10 +5,10 @@ from collections import defaultdict
 
 import matplotlib.pyplot as plt
 import numpy as np
-from earthscope_sfg_tools.tiledb_integration import TDBKinPositionArray
 
 from earthscope_sfg_workflows.logging import ProcessLogger as logger
 
+from ..data_mgmt.iceberg import KinPositionTable
 from ..data_mgmt.model import AssetEntry
 
 UNIX_EPOCH = np.datetime64("1970-01-01T00:00:00")
@@ -80,7 +80,7 @@ def get_rinex_timelast(rinex_asset: AssetEntry) -> datetime.datetime:
 
 
 def plot_kin_position_data(
-    kin_position_data: TDBKinPositionArray, rinex_entries: list[AssetEntry] | None = None
+    kin_position_data: KinPositionTable, rinex_entries: list[AssetEntry] | None = None
 ) -> None:
     """Plots KinPosition data over time.
     This function plots KinPosition data over time, with each subplot

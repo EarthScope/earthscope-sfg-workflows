@@ -1,8 +1,8 @@
 """CampaignSession — scoped, eager-initialising unit of work.
 
-Network and station are **fixed** at construction and cannot be mutated;
-they are the stable identity that anchors TileDB arrays (which are
-station-scoped and built once in ``__init__``).  Campaign and survey are
+Network and station are **fixed** at construction and cannot be mutated.
+Processed data lives in the workspace's SFG Iceberg catalog, scoped per
+campaign (:meth:`StationSession.campaign_tables`).  Campaign and survey are
 mutable slots that can be set at any time via :meth:`set_campaign` and
 :meth:`set_survey`.
 
@@ -17,7 +17,6 @@ from __future__ import annotations
 import json
 import warnings
 from collections.abc import Callable
-from dataclasses import dataclass
 from enum import Enum
 from functools import wraps
 from pathlib import Path
@@ -30,6 +29,7 @@ from earthscope_sfg_workflows.data_mgmt.core import (
     FileManager,
 )
 from earthscope_sfg_workflows.data_mgmt.filestore.disk_filestore import FsspecFileStore
+from earthscope_sfg_workflows.data_mgmt.iceberg import CampaignTables, SFGCatalog, local_catalog
 from earthscope_sfg_workflows.data_mgmt.model import (
     CampaignLayout,
     DirectoryTree,
@@ -38,7 +38,6 @@ from earthscope_sfg_workflows.data_mgmt.model import (
     SFGScope,
     StationLayout,
     SurveyLayout,
-    TileDBLayout,
 )
 from earthscope_sfg_workflows.data_mgmt.ports import (
     ArchiveNotFoundError,
@@ -51,13 +50,6 @@ _Site = Site  # alias kept for the .from_json() classmethod call below
 
 if TYPE_CHECKING:  # pragma: no cover
     from earthscope_sfg_tools.datamodels.metadata import Survey
-    from earthscope_sfg_tools.tiledb_integration import (
-        TDBAcousticArray,
-        TDBGNSSObsArray,
-        TDBIMUPositionArray,
-        TDBKinPositionArray,
-        TDBShotDataArray,
-    )
 
     from earthscope_sfg_workflows.services.ingest_service import IngestService
     from earthscope_sfg_workflows.services.processing_service import ProcessingService
@@ -178,42 +170,6 @@ def _require_site_metadata(method: _F) -> _F:
 
 
 # ---------------------------------------------------------------------------
-# TileDB handle registry
-# ---------------------------------------------------------------------------
-
-
-@dataclass
-class TileDBRegistry:
-    """Open TileDB array handles for a single station, held for the session lifetime.
-
-    Attributes
-    ----------
-    acoustic : TDBAcousticArray
-        TileDB array handle for acoustic shot data.
-    kin_position : TDBKinPositionArray
-        TileDB array handle for kinematic position data.
-    imu_position : TDBIMUPositionArray
-        TileDB array handle for IMU position data.
-    shotdata : TDBShotDataArray
-        TileDB array handle for processed shot data.
-    shotdata_pre : TDBShotDataArray
-        TileDB array handle for pre-processed shot data.
-    gnss_obs : TDBGNSSObsArray
-        TileDB array handle for primary GNSS observation data.
-    gnss_obs_secondary : TDBGNSSObsArray
-        TileDB array handle for secondary GNSS observation data.
-    """
-
-    acoustic: TDBAcousticArray
-    kin_position: TDBKinPositionArray
-    imu_position: TDBIMUPositionArray
-    shotdata: TDBShotDataArray
-    shotdata_pre: TDBShotDataArray
-    gnss_obs: TDBGNSSObsArray
-    gnss_obs_secondary: TDBGNSSObsArray
-
-
-# ---------------------------------------------------------------------------
 # CampaignSession
 # ---------------------------------------------------------------------------
 
@@ -221,9 +177,9 @@ class TileDBRegistry:
 class StationSession:
     """Scoped unit of work anchored to a fixed network/station pair.
 
-    Network and station are **immutable** after construction.  TileDB arrays are
-    station-scoped and materialised eagerly in ``__init__`` so that switching
-    campaigns never triggers a redundant rebuild.
+    Network and station are **immutable** after construction.  Processed data
+    lives in the workspace's SFG Iceberg catalog (``<root>/Iceberg``), opened
+    on first use and shared by every campaign of the session.
 
     Campaign and survey are **mutable** slots — call :meth:`set_campaign` to
     change campaign context (materialises directories, resolves metadata, and
@@ -251,8 +207,8 @@ class StationSession:
         Root directory of the active survey (requires survey to be set).
     survey_metadata_file : Path
         Metadata file path for the active survey (requires survey to be set).
-    tiledb_layout : TileDBLayout
-        TileDB layout for the current station.
+    sfg_catalog : SFGCatalog
+        The workspace's SFG Iceberg catalog.
     network_dir : Path
         Root directory for this network.
     station_dir : Path
@@ -317,6 +273,7 @@ class StationSession:
 
         self._catalog = catalog
         self._file_manager = file_manager
+        self._sfg_catalog: SFGCatalog | None = None
         self._archive = archive
 
         self._scope = SFGScope(network=network, station=station)
@@ -577,11 +534,25 @@ class StationSession:
     # ------------------------------------------------------------------
 
     @property
-    def tiledb_layout(self) -> TileDBLayout:
-        """Return the TileDB layout for the current station."""
-        return self._file_manager.directory_tree.tiledb(
-            network=self._scope.network, station=self._scope.station
-        )
+    def sfg_catalog(self) -> SFGCatalog:
+        """The workspace's local SFG Iceberg catalog, ``<root>/Iceberg`` (opened once)."""
+        if self._sfg_catalog is None:
+            warehouse = self._file_manager.directory_tree.iceberg_warehouse
+            self._sfg_catalog = local_catalog(Path(warehouse))
+        return self._sfg_catalog
+
+    def campaign_tables(self, shot_source: str = "DFOP00") -> CampaignTables:
+        """The active campaign's datasets in :attr:`sfg_catalog`.
+
+        Parameters
+        ----------
+        shot_source : str, optional
+            SV3 file type of the GNSS-A shots: ``"DFOP00"`` (SV3 pipeline) or
+            ``"QCPIN"`` (QC pipeline).
+        """
+        if self._scope.campaign is None:
+            raise ValueError("campaign_tables requires a campaign; call set_campaign() first")
+        return CampaignTables(self.sfg_catalog, self._scope, shot_source=shot_source)
 
     def ensure_campaign(self) -> CampaignLayout:
         """Materialise campaign directories and return the layout.

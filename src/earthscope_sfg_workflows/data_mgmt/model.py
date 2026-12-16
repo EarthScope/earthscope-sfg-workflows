@@ -74,8 +74,11 @@ class AssetKind(str, Enum):
         IMU-derived position data.
     KINRESIDUALS : str
         Kinematic solution residuals file.
-    GNSSOBSTDB : str
-        GNSS observation TileDB array.
+    SFG_L0 : str
+        Raw-file rows in the SFG Iceberg catalog's Level 0 tables (merge-job
+        child type of the raw-file ingests).
+    SFG_L2 : str
+        Refined shotdata in the SFG Iceberg catalog's Level 2 tables.
     BCOFFLOAD : str
         Bench-check offload data.
     QCSTA : str
@@ -106,7 +109,8 @@ class AssetKind(str, Enum):
     SHOTDATAPRE = "shotdata_pre"
     IMUPOSITION = "imuposition"
     KINRESIDUALS = "kinresiduals"
-    GNSSOBSTDB = "GNSSOBSTDB"
+    SFG_L0 = "sfg_l0"
+    SFG_L2 = "sfg_l2"
     BCOFFLOAD = "bcoffload"
     QCSTA = "qcsta"
 
@@ -367,7 +371,7 @@ _PROCESSED_DIR = "processed"
 _INTERMEDIATE_DIR = "intermediate"
 _LOGS_DIR = "logs"
 _QC_DIR = "qc"
-_TILEDB_DIR = "TileDB"
+_ICEBERG_DIR = "Iceberg"
 _PRIDE_DIR = "Pride"
 _GARPOS_DIR = "GARPOS"
 _GARPOS_RESULTS_DIR = "results"
@@ -379,126 +383,6 @@ _CAMPAIGN_SVP_FILE = "svp.csv"
 _CAMPAIGN_META_FILE = "campaign_meta.json"
 _SURVEY_META_FILE = "survey_meta.json"
 _CATALOG_DB_FILE = "catalog.sqlite"
-
-# TileDB arrays (per station)
-_TDB_ACOUSTIC = "acoustic.tdb"
-_TDB_KIN = "kin_position.tdb"
-_TDB_IMU = "imu_position.tdb"
-_TDB_SHOTDATA = "shotdata.tdb"
-_TDB_SHOTDATA_PRE = "shotdata_pre.tdb"
-_TDB_GNSS = "gnss_obs.tdb"
-_TDB_GNSS_SECONDARY = "gnss_obs_secondary.tdb"
-_TDB_QC_SHOTDATA = "qc_shotdata.tdb"
-_TDB_QC_SHOTDATA_PRE = "qc_shotdata_pre.tdb"
-_TDB_QC_KIN = "qc_kin_position.tdb"
-_TDB_QC_GNSS = "qc_gnss_obs.tdb"
-
-
-@dataclass(frozen=True, slots=True)
-class TileDBLayout:
-    """All TileDB array paths for a station. Pure path math.
-
-    Attributes
-    ----------
-    root : UPath
-        Base TileDB directory (``<station>/TileDB``).
-    acoustic : UPath
-        Path to the acoustic TileDB array.
-    kin_position : UPath
-        Path to the kinematic position TileDB array.
-    imu_position : UPath
-        Path to the IMU position TileDB array.
-    shotdata : UPath
-        Path to the shot-data TileDB array.
-    shotdata_pre : UPath
-        Path to the pre-processed shot-data TileDB array.
-    gnss_obs : UPath
-        Path to the primary GNSS observations TileDB array.
-    gnss_obs_secondary : UPath
-        Path to the secondary GNSS observations TileDB array.
-    qc_shotdata : UPath
-        Path to the QC shot-data TileDB array.
-    qc_shotdata_pre : UPath
-        Path to the QC pre-processed shot-data TileDB array.
-    qc_kin_position : UPath
-        Path to the QC kinematic position TileDB array.
-    qc_gnss_obs : UPath
-        Path to the QC GNSS observations TileDB array.
-
-    Methods
-    -------
-    for_station(station_dir)
-        Build a :class:`TileDBLayout` rooted under *station_dir*/TileDB.
-    all_paths
-        All TileDB paths (root + every array) as a flat tuple.
-    """
-
-    root: UPath
-    acoustic: UPath
-    kin_position: UPath
-    imu_position: UPath
-    shotdata: UPath
-    shotdata_pre: UPath
-    gnss_obs: UPath
-    gnss_obs_secondary: UPath
-    qc_shotdata: UPath
-    qc_shotdata_pre: UPath
-    qc_kin_position: UPath
-    qc_gnss_obs: UPath
-
-    @staticmethod
-    def for_station(station_dir: UPath) -> TileDBLayout:
-        """Build a TileDBLayout rooted under *station_dir*/TileDB.
-
-        Parameters
-        ----------
-        station_dir : UPath
-            Root directory of the station.
-
-        Returns
-        -------
-        TileDBLayout
-            A fully populated :class:`TileDBLayout` for the station.
-        """
-        root = station_dir / _TILEDB_DIR
-        return TileDBLayout(
-            root=root,
-            acoustic=root / _TDB_ACOUSTIC,
-            kin_position=root / _TDB_KIN,
-            imu_position=root / _TDB_IMU,
-            shotdata=root / _TDB_SHOTDATA,
-            shotdata_pre=root / _TDB_SHOTDATA_PRE,
-            gnss_obs=root / _TDB_GNSS,
-            gnss_obs_secondary=root / _TDB_GNSS_SECONDARY,
-            qc_shotdata=root / _TDB_QC_SHOTDATA,
-            qc_shotdata_pre=root / _TDB_QC_SHOTDATA_PRE,
-            qc_kin_position=root / _TDB_QC_KIN,
-            qc_gnss_obs=root / _TDB_QC_GNSS,
-        )
-
-    @property
-    def all_paths(self) -> tuple[UPath, ...]:
-        """All TileDB paths (root + every array) as a flat tuple.
-
-        Returns
-        -------
-        tuple[UPath, ...]
-            Ordered tuple of root followed by all array paths.
-        """
-        return (
-            self.root,
-            self.acoustic,
-            self.kin_position,
-            self.imu_position,
-            self.shotdata,
-            self.shotdata_pre,
-            self.gnss_obs,
-            self.gnss_obs_secondary,
-            self.qc_shotdata,
-            self.qc_shotdata_pre,
-            self.qc_kin_position,
-            self.qc_gnss_obs,
-        )
 
 
 @dataclass(frozen=True, slots=True)
@@ -607,8 +491,6 @@ class StationLayout:
         Mapping from campaign name to :class:`CampaignLayout`, or ``None``.
     metadata : UPath or None
         Path to ``site_metadata.json``, or ``None``.
-    tiledb : TileDBLayout or None
-        TileDB layout for this station, or ``None``.
 
     Methods
     -------
@@ -619,7 +501,6 @@ class StationLayout:
     root: UPath
     campaigns: dict[str, CampaignLayout | None] = field(default_factory=dict)
     metadata: UPath | None = None
-    tiledb: TileDBLayout | None = None
 
     @property
     def standard_dirs(self) -> tuple[UPath, ...]:
@@ -831,6 +712,9 @@ class DirectoryTree:
         Path to ``catalog.sqlite`` at the root.
     pride_dir : UPath
         Path to the ``Pride`` directory at the root.
+    iceberg_warehouse : UPath
+        Path to the ``Iceberg`` warehouse at the root: the local SFG catalog
+        holding every network, station and campaign's tables.
 
     Methods
     -------
@@ -846,8 +730,6 @@ class DirectoryTree:
         Return a :class:`NetworkLayout` for *network*.
     station(scope, *, network, station)
         Return a :class:`StationLayout` for a network/station pair.
-    tiledb(scope, *, network, station)
-        Return the :class:`TileDBLayout` for a network/station pair.
     campaign(scope, *, network, station, campaign)
         Return a :class:`CampaignLayout` for a network/station/campaign triple.
     survey(scope, *, network, station, campaign, survey)
@@ -859,12 +741,15 @@ class DirectoryTree:
     root: UPath
     catalog_db: UPath = field(default=None, init=False)  # type: ignore[assignment]
     pride_dir: UPath = field(default=None, init=False)  # type: ignore[assignment]
+    iceberg_warehouse: UPath = field(default=None, init=False)  # type: ignore[assignment]
 
     def __post_init__(self) -> None:
         if self.catalog_db is None:
             self.catalog_db = self.root / _CATALOG_DB_FILE
         if self.pride_dir is None:
             self.pride_dir = self.root / _PRIDE_DIR
+        if self.iceberg_warehouse is None:
+            self.iceberg_warehouse = self.root / _ICEBERG_DIR
 
     def network_dir(self, network: str) -> UPath:
         """Return the root directory for *network*.
@@ -1047,42 +932,7 @@ class DirectoryTree:
         return StationLayout(
             root=self.station_dir(network=net, station=sta),
             metadata=self.station_dir(network=net, station=sta) / "site_metadata.json",
-            tiledb=self.tiledb(network=net, station=sta),
         )
-
-    def tiledb(
-        self,
-        scope: SFGScope | None = None,
-        *,
-        network: str | None = None,
-        station: str | None = None,
-    ) -> TileDBLayout:
-        """Return the :class:`TileDBLayout` for *(network, station)* (no I/O).
-
-        Parameters
-        ----------
-        scope : SFGScope or None, optional
-            Scope providing ``network`` and ``station``, by default ``None``.
-        network : str or None, optional
-            Network identifier (used when *scope* is ``None``).
-        station : str or None, optional
-            Station identifier (used when *scope* is ``None``).
-
-        Returns
-        -------
-        TileDBLayout
-            TileDB layout for the station.
-
-        Raises
-        ------
-        ValueError
-            If ``network`` or ``station`` cannot be resolved.
-        """
-        net = scope.network if scope is not None else network
-        sta = scope.station if scope is not None else station
-        if net is None or sta is None:
-            raise ValueError("Provide scope or (network, station)")
-        return TileDBLayout.for_station(self.station_dir(network=net, station=sta))
 
     def campaign(
         self,
@@ -1328,5 +1178,4 @@ __all__ = [
     "IngestReport",
     "SFGScope",
     "SurveyLayout",
-    "TileDBLayout",
 ]

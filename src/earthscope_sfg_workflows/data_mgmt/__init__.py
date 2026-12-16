@@ -14,7 +14,6 @@ from .model import (
     GARPOSLayout,
     IngestReport,
     SFGScope,
-    TileDBLayout,
 )
 from .ports import (
     ArchiveAuthError,
@@ -48,5 +47,4 @@ __all__ = [
     "IngestReport",
     "LayoutInspector",
     "SFGScope",
-    "TileDBLayout",
 ]

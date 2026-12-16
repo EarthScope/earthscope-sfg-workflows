@@ -67,12 +67,9 @@ class TestPureModel:
         with pytest.raises(ValueError):
             workspace_tree.survey_dir(scope)
 
-    def test_tiledb_layout_is_pure(self, workspace_tree: DirectoryTree, scope: SFGScope) -> None:
-        layout = workspace_tree.tiledb(scope)
-        assert layout.acoustic == Path("/ws/cascadia/NCB1/TileDB/acoustic.tdb")
-        # All child paths share the layout root.
-        for p in layout.all_paths:
-            assert str(p).startswith("/ws/cascadia/NCB1/TileDB")
+    def test_iceberg_warehouse_is_at_root(self, workspace_tree: DirectoryTree) -> None:
+        # One warehouse for the workspace: every network/station/campaign's tables.
+        assert workspace_tree.iceberg_warehouse == Path("/ws/Iceberg")
 
     def test_asset_entry_addressability(self, scope: SFGScope) -> None:
         a = AssetEntry(kind=AssetKind.NOVATEL, scope=scope)

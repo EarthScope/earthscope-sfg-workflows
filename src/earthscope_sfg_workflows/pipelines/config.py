@@ -33,25 +33,16 @@ class NovatelConfig(BaseModel):
 
 
 class RinexConfig(BaseModel):
-    """Settings for RINEX generation/decimation from TileDB GNSS data."""
+    """Settings for RINEX generation/decimation from the catalog's GNSS observations."""
 
     override: bool = Field(False, title="Flag to Override Existing Data")
     n_processes: int = Field(default_factory=cpu_count, title="Number of Processes to Use")
     settings_path: Path | None = Field("", title="Settings Path")
-    time_interval: int | None = Field(1, title="Tile to Rinex Time Interval [h]")
-    processing_year: int | None = Field(
-        default=-1, description="Processing year to query tiledb", le=2100
-    )
     modulo_millis: int = Field(
         default=0,
         title="Decimation Modulo (ms)",
         description="Decimation modulo in milliseconds (e.g., 1000 for 1 Hz, 15000 for 15s). If 0, no decimation. LLI from skipped epochs is propagated.",
         ge=0,
-    )
-    use_secondary: bool = Field(
-        False,
-        title="Use Secondary GNSS observation Data",
-        description="If True, uses the secondary GNSS observation data for processing.",
     )
 
     model_config = ConfigDict(arbitrary_types_allowed=True)
@@ -175,7 +166,7 @@ class QCPipelineConfig(BaseModel):
     pride_config: PrideConfig = PrideConfig()
     # QC data is intermittent, so default to 24h query windows to avoid walking
     # many empty hourly slices during tdb2rnx (SV3 pipeline keeps the 1h default).
-    rinex_config: RinexConfig = RinexConfig(time_interval=24)
+    rinex_config: RinexConfig = RinexConfig()
     kin_config: KinConfig = KinConfig()
     position_update_config: PositionUpdateConfig = PositionUpdateConfig()
     svp_config: SVPConfig = SVPConfig()

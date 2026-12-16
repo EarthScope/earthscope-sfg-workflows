@@ -183,7 +183,7 @@ if __name__ == "__main__":
             "override_products_download": False,
             "override": False,
         },
-        "rinex_config": {"n_processes": 5, "time_interval": 24, "override": False},
+        "rinex_config": {"n_processes": 5, "override": False},
     }
     secondary_config_true = {"pride_config": {"cutoff_elevation": 10, "override": True}}
 

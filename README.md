@@ -143,8 +143,10 @@ EarthScope archive, and in-memory fakes for tests).
 
 `WorkflowHandler` wraps a `Workspace`, which manages a pool of
 `StationSession` instances keyed by `(network, station)`. Sessions are
-created once and reused on campaign switches — TileDB arrays are opened at
-construction and never rebuilt. Services (`IngestService`, `ProcessingService`,
+created once and reused on campaign switches. Processed data (GNSS
+observations, shotdata, PPP and IMU positions) lives in one SFG Iceberg
+catalog per workspace, `<root>/Iceberg`, written and read through the `sfg`
+binary of `earthscope-sfg-tools`. Services (`IngestService`, `ProcessingService`,
 `SyncService`) are lazy properties on each session; they are constructed on
 first access.
 

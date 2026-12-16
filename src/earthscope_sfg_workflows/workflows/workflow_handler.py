@@ -794,7 +794,6 @@ class WorkflowHandler:
 
     def modeling_plot_shotdata_replies_per_transponder_qc(
         self,
-        shotdata_uri: str | Path,
         save_fig: bool = True,
         show_fig: bool = False,
         start: "datetime | None" = None,
@@ -810,9 +809,6 @@ class WorkflowHandler:
 
         Parameters
         ----------
-        shotdata_uri : str or Path
-            URI or file-system path to the TileDB shot-data array, as passed
-            to `parse_surveys_qc`.
         save_fig : bool, optional
             When ``True``, save the figure to the campaign output directory.
             Default is ``True``.
@@ -825,7 +821,7 @@ class WorkflowHandler:
             the full-campaign fallback).
         """
         self.modeling_get_garpos_handler().plot_shotdata_replies_per_transponder_qc(
-            shotdata_uri=shotdata_uri,
+            shotdata=self._session.pipeline.get_qc().tables.shotdata,
             savefig=save_fig,
             showfig=show_fig,
             start=start,
@@ -1001,7 +997,7 @@ class WorkflowHandler:
         qc_pipeline = self._session.pipeline.get_qc()
         gp_dir_list = handler.parse_surveys_qc(
             override=False,
-            shotdata_uri=qc_pipeline.qcShotDataFinalTDB.uri,
+            shotdata=qc_pipeline.tables.shotdata,
             start=survey_start,
             end=survey_end,
             survey_id=survey_id,

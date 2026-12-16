@@ -1,18 +1,19 @@
-"""Integration tests for SV3Pipeline using real sub-sampled fixture data.
+"""Integration tests for SV3Pipeline against a real local SFG Iceberg catalog.
 
 These tests cover:
-- KIN file → TileDB kin_position (``process_kin``)
-- TileDB shotdata_pre + kin_position → final shotdata (``update_shotdata``)
+- KIN file → ``gnssa_l1.gnss_antenna_positions_ppp`` (``process_kin``, real ``sfg ingest``)
+- L0 shotdata_pre + L1 PPP positions → L2 shotdata (``update_shotdata``)
+- Raw-file ingests and RINEX export bookkeeping (``sfg`` calls mocked)
 - Idempotency: each stage is a no-op when already complete
 - Config injection: ``override=True`` forces re-processing
 - Exception paths: ``NoKinFound``, ``NoDFOP00Found`` on empty catalogs
 
 Fixture data lives in ``tests/fixtures/NCC1_2025_A_1126/`` and is a
-lightweight (< 500 KB) sub-sample of a real NCC1 2025 campaign.  TileDB
-arrays are created fresh in pytest ``tmp_path`` for full isolation.
+lightweight (< 500 KB) sub-sample of a real NCC1 2025 campaign. Each test
+gets a fresh warehouse in pytest ``tmp_path``.
 
-Skipped automatically when the fixture directory is absent (e.g., CI without
-the external SSD) or when optional pipeline dependencies are not installed.
+Skipped automatically when the fixture directory is absent or the ``sfg``
+binary cannot be found.
 """
 
 from __future__ import annotations
@@ -26,24 +27,20 @@ import pytest
 
 FIXTURES = Path(__file__).parent / "fixtures" / "NCC1_2025_A_1126"
 
-# ---------------------------------------------------------------------------
-# Skip the entire module when fixtures or heavy deps are missing
-# ---------------------------------------------------------------------------
-
 pytestmark = pytest.mark.skipif(
     not FIXTURES.exists(),
     reason="Fixture directory tests/fixtures/NCC1_2025_A_1126 not present",
 )
 
 try:
-    from earthscope_sfg_tools.tiledb_integration.arrays import (
-        TDBKinPositionArray,
-        TDBShotDataArray,
-    )
+    from earthscope_sfg_tools.sfg import Sfg
 
-    _TILEDB_DEPS = True
-except ImportError:
-    _TILEDB_DEPS = False
+    Sfg()
+    _SFG = True
+except Exception:  # noqa: BLE001 - no binary, or the package is missing
+    _SFG = False
+
+needs_sfg = pytest.mark.skipif(not _SFG, reason="sfg binary not available")
 
 
 # ---------------------------------------------------------------------------
@@ -53,6 +50,7 @@ except ImportError:
 NETWORK = "cascadia-gorda"
 STATION = "NCC1"
 CAMPAIGN = "2025_A_1126"
+DAY = datetime.datetime(2025, 9, 8, tzinfo=datetime.UTC)
 
 
 # ---------------------------------------------------------------------------
@@ -64,15 +62,6 @@ def _make_scope():
     from earthscope_sfg_workflows.data_mgmt.model import SFGScope
 
     return SFGScope(network=NETWORK, station=STATION, campaign=CAMPAIGN)
-
-
-def _build_tiledb_layout(base: Path):
-    """Create a TileDBLayout rooted under *base*/TileDB."""
-    from upath import UPath
-
-    from earthscope_sfg_workflows.data_mgmt.model import TileDBLayout
-
-    return TileDBLayout.for_station(UPath(base))
 
 
 def _build_campaign_layout(base: Path):
@@ -87,64 +76,113 @@ def _build_campaign_layout(base: Path):
     return layout
 
 
-def _make_pipeline(tmp_path: Path, catalog, *, config=None):
-    """Build an SV3Pipeline backed by *catalog* and fresh TileDB arrays."""
-    from earthscope_sfg_workflows.pipelines.sv3_pipeline import SV3Pipeline
+def _make_tables(tmp_path: Path):
+    from earthscope_sfg_workflows.data_mgmt.iceberg import CampaignTables, local_catalog
 
-    scope = _make_scope()
-    tdb_layout = _build_tiledb_layout(tmp_path / "station")
-    campaign_layout = _build_campaign_layout(tmp_path / "campaign")
+    return CampaignTables(local_catalog(tmp_path / "Iceberg"), _make_scope())
+
+
+def _make_pipeline(tmp_path: Path, catalog, *, config=None):
+    """Build an SV3Pipeline backed by *catalog* and a fresh local warehouse."""
+    from earthscope_sfg_workflows.pipelines.sv3_pipeline import SV3Pipeline
 
     return SV3Pipeline(
         catalog=catalog,
-        scope=scope,
-        tiledb_layout=tdb_layout,
-        campaign_layout=campaign_layout,
+        scope=_make_scope(),
+        tables=_make_tables(tmp_path),
+        campaign_layout=_build_campaign_layout(tmp_path / "campaign"),
         config=config,
     )
 
 
-def _add_kin_entry(catalog, kin_file: Path):
-    """Catalog a KIN asset entry for the NCC1 scope."""
+def _add_entry(catalog, kind, path: Path):
+    """Catalog an asset of *kind* at *path* for the NCC1 scope."""
     from upath import UPath
 
-    from earthscope_sfg_workflows.data_mgmt.model import AssetEntry, AssetKind
+    from earthscope_sfg_workflows.data_mgmt.model import AssetEntry
 
-    scope = _make_scope()
-    entry = AssetEntry(
-        kind=AssetKind.KIN,
-        scope=scope,
-        local_path=UPath(kin_file),
-        timestamp_created=datetime.datetime.now(tz=datetime.UTC),
+    return catalog.add(
+        AssetEntry(
+            kind=kind,
+            scope=_make_scope(),
+            local_path=UPath(path),
+            timestamp_created=datetime.datetime.now(tz=datetime.UTC),
+        )
     )
-    return catalog.add(entry)
 
 
-def _seed_tiledb_from_parquet(pipeline) -> None:
-    """Write fixture parquet data into the pipeline's kin_position and shotdata_pre TileDB arrays.
+def _add_kin_entry(catalog, kin_file: Path):
+    from earthscope_sfg_workflows.data_mgmt.model import AssetKind
 
-    Uses ``validate=False`` because the parquet files store pingTime/returnTime as
-    datetime64, whereas the write schema expects them as GPS-second floats before
-    the internal coercion step.  The underlying write_df handles both types when
-    validation is bypassed.
-    """
-    kin_df = pd.read_parquet(FIXTURES / "kin_position_sample.parquet")
-    pre_df = pd.read_parquet(FIXTURES / "shotdata_pre_sample.parquet")
+    return _add_entry(catalog, AssetKind.KIN, kin_file)
 
-    # Write kin_position — schema accepts datetime64[ms]
-    if not kin_df.empty:
-        kin_df["time"] = pd.to_datetime(kin_df["time"]).astype("datetime64[ms]")
-        pipeline.kinPositionTDB.write_df(kin_df)
 
-    # Write shotdata_pre — reset index to expose pingTime as a column, skip
-    # pandera validation because parquet stores timestamps as datetime64 while
-    # the schema expects GPS-second floats (coerce path is incompatible here).
-    if not pre_df.empty:
-        if "pingTime" not in pre_df.columns:
-            pre_df = pre_df.reset_index()
-        pre_df["pingTime"] = pd.to_datetime(pre_df["pingTime"]).astype("datetime64[ns]")
-        pre_df["returnTime"] = pd.to_datetime(pre_df["returnTime"]).astype("datetime64[ns]")
-        pipeline.shotDataPreTDB.write_df(pre_df, validate=False)
+def _add_novatel770_entry(catalog, fake_path: Path):
+    from earthscope_sfg_workflows.data_mgmt.model import AssetKind
+
+    return _add_entry(catalog, AssetKind.NOVATEL770, fake_path)
+
+
+def _shotdata_pre_fixture() -> pd.DataFrame:
+    """The fixture shotdata, as the pipeline reads it (GPS-second times)."""
+    df = pd.read_parquet(FIXTURES / "shotdata_pre_sample.parquet")
+    if "pingTime" not in df.columns:
+        df = df.reset_index()
+    for col in ("pingTime", "returnTime"):
+        df[col] = pd.to_datetime(df[col]).astype("int64") / 1e9
+    return df.assign(stream_edid=f"{NETWORK}.{STATION}.{CAMPAIGN}.DFOP00.INTG-RPLY")
+
+
+class _FrameShotData:
+    """In-memory stand-in for the Level 0 shotdata, which only raw files can write."""
+
+    def __init__(self, df: pd.DataFrame) -> None:
+        self.df = df
+
+    def get_unique_dates(self):
+        from earthscope_sfg_tools.datamodels.observationdata.constants import LEAP_SECONDS
+
+        days = pd.to_datetime(self.df["pingTime"] - LEAP_SECONDS, unit="s")
+        return days.dt.floor("D").unique().to_numpy().astype("datetime64[D]")
+
+    def read_df(self, start, end=None):
+        from earthscope_sfg_tools.datamodels.observationdata.constants import LEAP_SECONDS
+
+        start = (
+            pd.Timestamp(start, tz="UTC")
+            if pd.Timestamp(start).tzinfo is None
+            else pd.Timestamp(start)
+        )
+        end = (
+            start + pd.Timedelta(days=1)
+            if end is None
+            else pd.Timestamp(end, tz="UTC")
+            if pd.Timestamp(end).tzinfo is None
+            else pd.Timestamp(end)
+        )
+        t = pd.to_datetime(self.df["pingTime"] - LEAP_SECONDS, unit="s", utc=True)
+        return self.df[(t >= start) & (t < end)].reset_index(drop=True)
+
+
+def _seed(pipeline) -> None:
+    """Stand in the fixture shots for L0 and ingest the fixture KIN file into L1."""
+    pipeline.tables.shotdata_pre = _FrameShotData(_shotdata_pre_fixture())
+    pipeline.tables.ingest_kin([FIXTURES / "kin_2025251_ncc1.kin"])
+
+
+def _result(*, inputs=(), errors=()):
+    """An ``sfg`` Result as a mocked call returns it."""
+    from earthscope_sfg_tools.sfg import Result
+
+    return Result.model_validate(
+        {
+            "command": "ingest",
+            "status": "failed" if errors else "ok",
+            "exit_code": 1 if errors else 0,
+            "inputs": [{"path": str(p), "status": "ok"} for p in inputs],
+            "errors": [{"stage": "parse", "message": m} for m in errors],
+        }
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -162,15 +200,15 @@ def catalog():
 
 @pytest.fixture()
 def pipeline(tmp_path, catalog):
-    """SV3Pipeline with a fresh in-memory catalog and tmp TileDB arrays."""
+    """SV3Pipeline with a fresh in-memory catalog and warehouse."""
     return _make_pipeline(tmp_path, catalog)
 
 
 @pytest.fixture()
 def seeded_pipeline(tmp_path, catalog):
-    """Pipeline with shotdata_pre and kin_position pre-loaded from parquet fixtures."""
+    """Pipeline with shotdata_pre and PPP positions loaded from the fixtures."""
     p = _make_pipeline(tmp_path, catalog)
-    _seed_tiledb_from_parquet(p)
+    _seed(p)
     return p
 
 
@@ -179,32 +217,28 @@ def seeded_pipeline(tmp_path, catalog):
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.skipif(not _TILEDB_DEPS, reason="earthscope_sfg_tools not installed")
+@needs_sfg
 class TestProcessKin:
     """Tests for SV3Pipeline.process_kin()."""
 
-    def test_writes_rows_to_tiledb(self, pipeline, catalog, tmp_path):
-        """KIN file from catalog → kin_position TileDB receives rows."""
-        kin_file = FIXTURES / "kin_2025251_ncc1.kin"
-        _add_kin_entry(catalog, kin_file)
+    def test_writes_ppp_rows(self, pipeline, catalog):
+        """KIN file from catalog → PPP table receives rows."""
+        _add_kin_entry(catalog, FIXTURES / "kin_2025251_ncc1.kin")
 
         pipeline.process_kin()
 
-        df = pipeline.kinPositionTDB.read_df(
-            start=datetime.datetime(2025, 9, 8, tzinfo=datetime.UTC),
-            end=datetime.datetime(2025, 9, 8, 0, 1, tzinfo=datetime.UTC),
+        df = pipeline.tables.kin_position.read_df(
+            start=DAY, end=DAY + datetime.timedelta(minutes=1)
         )
         assert len(df) > 0, "Expected kin_position rows after process_kin"
 
-    def test_marks_entry_processed(self, pipeline, catalog, tmp_path):
+    def test_marks_entry_processed(self, pipeline, catalog):
         """process_kin marks the KIN catalog entry as processed."""
-        kin_file = FIXTURES / "kin_2025251_ncc1.kin"
-        entry = _add_kin_entry(catalog, kin_file)
+        entry = _add_kin_entry(catalog, FIXTURES / "kin_2025251_ncc1.kin")
 
         pipeline.process_kin()
 
-        updated = catalog.by_id(entry.id)
-        assert updated.is_processed, "KIN entry should be marked processed"
+        assert catalog.by_id(entry.id).is_processed, "KIN entry should be marked processed"
 
     def test_raises_no_kin_found_when_catalog_empty(self, pipeline):
         """process_kin raises NoKinFound when no KIN entries exist."""
@@ -213,57 +247,40 @@ class TestProcessKin:
         with pytest.raises(NoKinFound):
             pipeline.process_kin()
 
-    def test_idempotent_second_run_skips(self, pipeline, catalog, tmp_path):
-        """Second process_kin call skips because entry is already processed."""
+    def test_idempotent_second_run_skips(self, pipeline, catalog):
+        """Second process_kin call skips because the entry is already processed."""
         from earthscope_sfg_workflows.pipelines.exceptions import NoKinFound
 
-        kin_file = FIXTURES / "kin_2025251_ncc1.kin"
-        _add_kin_entry(catalog, kin_file)
-
+        _add_kin_entry(catalog, FIXTURES / "kin_2025251_ncc1.kin")
         pipeline.process_kin()
 
-        # Second call: entry is now marked processed — assets_to_process returns []
         with pytest.raises(NoKinFound):
             pipeline.process_kin()
 
-    def test_override_reruns_processed_entries(self, tmp_path, catalog):
-        """override=True in KinConfig forces reprocessing of already-processed KIN entries."""
+    def test_override_replaces_rows(self, tmp_path, catalog):
+        """override=True re-ingests processed KIN entries without duplicating rows."""
         from earthscope_sfg_workflows.pipelines.config import SV3PipelineConfig
 
         config = SV3PipelineConfig()
         config.kin_config.override = True
         p = _make_pipeline(tmp_path, catalog, config=config)
+        _add_kin_entry(catalog, FIXTURES / "kin_2025251_ncc1.kin")
 
-        kin_file = FIXTURES / "kin_2025251_ncc1.kin"
-        _add_kin_entry(catalog, kin_file)
-
-        # First pass
+        p.process_kin()
+        first = len(p.tables.kin_position.read_df(start=DAY))
         p.process_kin()
 
-        # Second pass with override — should not raise
-        p.process_kin()
+        assert len(p.tables.kin_position.read_df(start=DAY)) == first > 0
 
-        df = p.kinPositionTDB.read_df(
-            start=datetime.datetime(2025, 9, 8, tzinfo=datetime.UTC),
-            end=datetime.datetime(2025, 9, 8, 0, 1, tzinfo=datetime.UTC),
-        )
-        assert len(df) > 0, "Expected kin_position rows after override re-run"
-
-    def test_longitude_wraparound_corrected(self, pipeline, catalog, tmp_path):
-        """process_kin converts longitudes > 180 to negative (PRIDE outputs 0–360)."""
-        kin_file = FIXTURES / "kin_2025251_ncc1.kin"
-        _add_kin_entry(catalog, kin_file)
+    def test_longitudes_in_range(self, pipeline, catalog):
+        """Kin frames carry -180..180 longitudes (PRIDE writes 0..360)."""
+        _add_kin_entry(catalog, FIXTURES / "kin_2025251_ncc1.kin")
 
         pipeline.process_kin()
 
-        df = pipeline.kinPositionTDB.read_df(
-            start=datetime.datetime(2025, 9, 8, tzinfo=datetime.UTC),
-            end=datetime.datetime(2025, 9, 8, 0, 1, tzinfo=datetime.UTC),
-        )
+        df = pipeline.tables.kin_position.read_df(start=DAY)
         assert len(df) > 0, "Need rows to check longitude"
-        assert (df["longitude"] <= 180).all(), (
-            "All longitudes should be <= 180 after wraparound fix"
-        )
+        assert (df["longitude"].between(-180, 180)).all()
 
 
 # ---------------------------------------------------------------------------
@@ -271,84 +288,98 @@ class TestProcessKin:
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.skipif(not _TILEDB_DEPS, reason="earthscope_sfg_tools not installed")
+@needs_sfg
 class TestUpdateShotdata:
     """Tests for SV3Pipeline.update_shotdata()."""
 
-    def test_writes_final_shotdata(self, seeded_pipeline, catalog):
-        """update_shotdata writes rows to shotDataFinalTDB given pre-seeded inputs."""
+    def test_writes_final_shotdata(self, seeded_pipeline):
+        """update_shotdata writes L2 shotdata given seeded inputs."""
         seeded_pipeline.update_shotdata()
 
-        df = seeded_pipeline.shotDataFinalTDB.read_df(
-            start=datetime.datetime(2025, 9, 7, tzinfo=datetime.UTC),
-            end=datetime.datetime(2025, 9, 14, tzinfo=datetime.UTC),
+        df = seeded_pipeline.tables.shotdata.read_df(
+            start=DAY - datetime.timedelta(days=1), end=DAY + datetime.timedelta(days=6)
         )
-        assert len(df) > 0, "Expected shotdata_final rows after update_shotdata"
+        assert len(df) > 0, "Expected final shotdata rows after update_shotdata"
 
-    def test_idempotent_second_run_skips(self, seeded_pipeline, catalog):
-        """Second update_shotdata call is a no-op (merge job already recorded)."""
+    def test_idempotent_second_run_skips(self, seeded_pipeline):
+        """A second update_shotdata call does not change the L2 rows."""
+        window = {
+            "start": DAY - datetime.timedelta(days=1),
+            "end": DAY + datetime.timedelta(days=6),
+        }
+        seeded_pipeline.update_shotdata()
+        first = len(seeded_pipeline.tables.shotdata.read_df(**window))
+
         seeded_pipeline.update_shotdata()
 
-        df_after_first = seeded_pipeline.shotDataFinalTDB.read_df(
-            start=datetime.datetime(2025, 9, 7, tzinfo=datetime.UTC),
-            end=datetime.datetime(2025, 9, 14, tzinfo=datetime.UTC),
-        )
-        row_count_after_first = len(df_after_first)
-
-        # Second call should be a no-op due to merge job
-        seeded_pipeline.update_shotdata()
-
-        df_after_second = seeded_pipeline.shotDataFinalTDB.read_df(
-            start=datetime.datetime(2025, 9, 7, tzinfo=datetime.UTC),
-            end=datetime.datetime(2025, 9, 14, tzinfo=datetime.UTC),
-        )
-        assert len(df_after_second) == row_count_after_first, (
-            "Second update_shotdata call should not add duplicate rows"
-        )
+        assert len(seeded_pipeline.tables.shotdata.read_df(**window)) == first
 
     def test_override_reruns_despite_merge_job(self, tmp_path, catalog):
-        """override=True forces update_shotdata to re-run even with existing merge job."""
+        """override=True re-runs update_shotdata; rewriting replaces, not duplicates."""
         from earthscope_sfg_workflows.pipelines.config import SV3PipelineConfig
 
         config = SV3PipelineConfig()
         p = _make_pipeline(tmp_path, catalog, config=config)
-        _seed_tiledb_from_parquet(p)
+        _seed(p)
+        window = {
+            "start": DAY - datetime.timedelta(days=1),
+            "end": DAY + datetime.timedelta(days=6),
+        }
 
         p.update_shotdata()
-
-        # Confirm merge job was recorded
         assert len(catalog._merge_jobs) > 0, "Expected merge job after first update_shotdata"
+        first = len(p.tables.shotdata.read_df(**window))
 
-        merge_job_count_before = len(catalog._merge_jobs)
-
-        # Re-run with override — same merge signature added again (idempotent to set)
         config.position_update_config.override = True
         p.update_shotdata()
 
-        # Still at least one merge job recorded (set de-dups same sig)
-        assert len(catalog._merge_jobs) >= merge_job_count_before
+        assert len(p.tables.shotdata.read_df(**window)) == first
 
-    def test_empty_tiledb_returns_early(self, pipeline, catalog):
-        """update_shotdata returns without error when both TileDB arrays are empty."""
-        # No data seeded — get_merge_signature_shotdata will raise, update_shotdata catches it
+    def test_empty_catalog_returns_early(self, pipeline):
+        """update_shotdata returns without error when nothing has been ingested."""
         pipeline.update_shotdata()  # must not raise
 
 
 # ---------------------------------------------------------------------------
-# Tests: process_dfop00 exception path
+# Tests: process_dfop00
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.skipif(not _TILEDB_DEPS, reason="earthscope_sfg_tools not installed")
 class TestProcessDFOP00:
-    """Tests for SV3Pipeline.process_dfop00() exception paths."""
+    """Tests for SV3Pipeline.process_dfop00()."""
 
+    @needs_sfg
     def test_raises_no_dfop00_when_catalog_empty(self, pipeline):
         """process_dfop00 raises NoDFOP00Found when no DFOP00 entries are cataloged."""
         from earthscope_sfg_workflows.pipelines.exceptions import NoDFOP00Found
 
         with pytest.raises(NoDFOP00Found):
             pipeline.process_dfop00()
+
+    @needs_sfg
+    def test_ingests_and_records_merge_job(self, tmp_path, catalog, pipeline):
+        """DFOP00 files are ingested once and their merge job recorded."""
+        from unittest.mock import patch
+
+        from earthscope_sfg_workflows.data_mgmt.model import AssetKind
+
+        dfop = tmp_path / "NCC1_2025_251.DFOP00.raw"
+        dfop.touch()
+        entry = _add_entry(catalog, AssetKind.DFOP00, dfop)
+
+        with patch.object(
+            type(pipeline.tables), "ingest_raw", return_value=_result(inputs=[dfop])
+        ) as ingest:
+            pipeline.process_dfop00()
+            pipeline.process_dfop00()
+
+        ingest.assert_called_once()
+        assert catalog.is_merge_complete(
+            parent_type=AssetKind.DFOP00.value,
+            child_type=AssetKind.SFG_L0.value,
+            parent_ids=[entry.id],
+        )
+        assert catalog.by_id(entry.id).is_processed
 
 
 # ---------------------------------------------------------------------------
@@ -454,135 +485,76 @@ class TestCatalogDeduplication:
 
 
 # ---------------------------------------------------------------------------
-# Tests: data round-trip (parquet → TileDB → DataFrame)
+
+# ---------------------------------------------------------------------------
+# Tests: frame round-trip (shotdata ↔ gnssa_community_standard)
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.skipif(not _TILEDB_DEPS, reason="earthscope_sfg_tools not installed")
-class TestTileDBRoundTrip:
-    """Tests that fixture data survives a write → read round-trip through TileDB."""
+class TestShotdataFrames:
+    """The shotdata frame survives conversion to catalog rows and back."""
 
-    def test_kin_position_round_trip(self, tmp_path):
-        """kin_position parquet data can be written to and read back from TileDB."""
-        from upath import UPath
+    def test_round_trip(self):
+        from earthscope_sfg_workflows.data_mgmt.iceberg import frames
 
-        kin_df = pd.read_parquet(FIXTURES / "kin_position_sample.parquet")
-        uri = tmp_path / "kin_position_rt.tdb"
-        arr = TDBKinPositionArray(UPath(uri))
+        df = _shotdata_pre_fixture()
+        back = frames.community_to_shotdata(frames.shotdata_to_community(df))
 
-        kin_df["time"] = pd.to_datetime(kin_df["time"]).astype("datetime64[ms]")
-        arr.write_df(kin_df)
+        assert len(back) == len(df)
+        expected = df.sort_values("pingTime", ignore_index=True)
+        for col in ("pingTime", "returnTime", "tt", "east0", "north1", "head0"):
+            pd.testing.assert_series_equal(back[col], expected[col], check_dtype=False, atol=1e-6)
+        assert (back["transponderID"] == expected["transponderID"]).all()
 
-        read_back = arr.read_df(
-            start=kin_df["time"].min(),
-            end=kin_df["time"].max() + pd.Timedelta(seconds=1),
-        )
-        assert len(read_back) == len(kin_df), (
-            f"Round-trip row count mismatch: wrote {len(kin_df)}, read {len(read_back)}"
-        )
+    def test_catalog_times_are_utc(self):
+        """Catalog transmit times are UTC: shotdata GPS seconds minus the leap seconds."""
+        from earthscope_sfg_tools.datamodels.observationdata.constants import LEAP_SECONDS
 
-    def test_shotdata_pre_round_trip(self, tmp_path):
-        """shotdata_pre parquet data can be written to and read back from TileDB.
+        from earthscope_sfg_workflows.data_mgmt.iceberg import frames
 
-        Uses ``validate=False`` because the parquet fixtures store timestamps as
-        datetime64 while the schema expects GPS-second floats.
-        """
-        from upath import UPath
-
-        pre_df = pd.read_parquet(FIXTURES / "shotdata_pre_sample.parquet")
-        if "pingTime" not in pre_df.columns:
-            pre_df = pre_df.reset_index()
-        pre_df["pingTime"] = pd.to_datetime(pre_df["pingTime"]).astype("datetime64[ns]")
-        pre_df["returnTime"] = pd.to_datetime(pre_df["returnTime"]).astype("datetime64[ns]")
-
-        uri = tmp_path / "shotdata_pre_rt.tdb"
-        arr = TDBShotDataArray(UPath(uri))
-        arr.write_df(pre_df, validate=False)
-
-        read_back = arr.read_df(
-            start=pre_df["pingTime"].min(),
-            end=pre_df["pingTime"].max() + pd.Timedelta(seconds=1),
-        )
-        assert len(read_back) > 0, "Expected rows after round-trip"
+        df = _shotdata_pre_fixture().head(1)
+        t = frames.shotdata_to_community(df)["T_transmit"][0].as_py()
+        assert t.timestamp() == pytest.approx(df["pingTime"].iloc[0] - LEAP_SECONDS)
 
 
 # ---------------------------------------------------------------------------
-# Helpers for novatel / rinex tests
+# Helpers for the Novatel / RINEX tests
 # ---------------------------------------------------------------------------
 
-_NOV770_MOCK = "earthscope_sfg_workflows.pipelines.sv3_pipeline.novb_ops.novatel_770_2tile"
-_TDB2RNX_MOCK = "earthscope_sfg_workflows.pipelines.sv3_pipeline.tdb2rnx"
-
-
-def _successful_completed_process():
-    """A zero-returncode ``CompletedProcess``, matching the Go-binary wrapper's
-    real return type — callers check ``.returncode`` before recording merge
-    jobs, so mocks must return this rather than a bare ``MagicMock``.
-    """
-    import subprocess
-
-    return subprocess.CompletedProcess(args=[], returncode=0, stdout="", stderr="")
-
-
-_T0 = datetime.datetime(2025, 9, 8, 0, 0, 0, tzinfo=datetime.UTC)
-_T1 = datetime.datetime(2025, 9, 9, 0, 0, 0, tzinfo=datetime.UTC)
-
-
-def _add_novatel770_entry(catalog, fake_path: Path):
-    """Catalog a NOVATEL770 asset entry pointing at *fake_path*."""
-    from upath import UPath
-
-    from earthscope_sfg_workflows.data_mgmt.model import AssetEntry, AssetKind
-
-    scope = _make_scope()
-    entry = AssetEntry(
-        kind=AssetKind.NOVATEL770,
-        scope=scope,
-        local_path=UPath(fake_path),
-        timestamp_created=datetime.datetime.now(tz=datetime.UTC),
-    )
-    return catalog.add(entry)
-
-
-# Real RINEX fixture produced from NCC1 DOY-251 (2025-09-08) data.
-# Contains a valid header and the first 5 one-second observation epochs.
-# tdb2rnx now always writes the long-format v3/v4 RINEX filename regardless
-# of the configured RINEX version, so the fixture is copied under a `.rnx`
-# name to match; the header content itself is unaffected.
 _RINEX_FIXTURE = FIXTURES / "NCC12510.25o"
+_RINEX_NAME = "NCC100USA_R_20252510000_01D_01S_MO.rnx"
 
 
-def _make_fake_tdb2rnx(rinex_dest: Path, filenames: list[str] | None = None):
-    """Return a side-effect callable that copies the real RINEX fixture into CWD.
+def _fake_export(rinex_dest: Path, names: tuple[str, ...] = (_RINEX_NAME,)):
+    """A stand-in for ``CampaignTables.export_rinex`` that copies the fixture.
 
-    The pipeline ``chdir``s into *rinex_dest* before calling ``tdb2rnx``, so
-    the side effect writes to ``Path.cwd()`` at call time.  Using the real
-    RINEX fixture means ``rinex_get_time_range`` runs on actual data and the
-    catalog entries receive genuine timestamps — no extra mock needed.
+    The fixture is a real RINEX file, so ``rinex_get_time_range`` gives the
+    catalog entries genuine timestamps.
     """
-    import subprocess
 
-    _names = filenames or ["NCC1_2025_251_R_20252510000_01D_01S_MO.rnx"]
+    def _export(out_dir, settings, **kwargs):
+        Path(out_dir).mkdir(parents=True, exist_ok=True)
+        paths = []
+        for name in names:
+            dest = Path(out_dir) / name
+            shutil.copy(_RINEX_FIXTURE, dest)
+            paths.append(dest)
+        return paths
 
-    def _side_effect(**_kwargs):
-        cwd = Path.cwd()
-        for name in _names:
-            if _RINEX_FIXTURE.exists():
-                shutil.copy(_RINEX_FIXTURE, cwd / name)
-            else:
-                # Fallback when fixture SSD is absent: write minimal valid header.
-                (cwd / name).write_text(
-                    "     2.11           O                   G                   RINEX VERSION / TYPE\n"
-                    "NCC1                                                        MARKER NAME         \n"
-                    "  2025     9     8     0     0    0.0000000     GPS         TIME OF FIRST OBS   \n"
-                    "  2025     9     8     0     0    4.0000000     GPS         TIME OF LAST OBS    \n"
-                    "                                                            END OF HEADER       \n"
-                    " 25  9  8  0  0  0.0000000  0  1G05\n"
-                    "  20000000.000 8\n"
-                )
-        return subprocess.CompletedProcess(args=[], returncode=0, stdout="", stderr="")
+    return _export
 
-    return _side_effect
+
+def _patch_tables(pipeline, **methods):
+    """Patch CampaignTables methods on *pipeline*'s tables class."""
+    from contextlib import ExitStack
+    from unittest.mock import patch
+
+    stack = ExitStack()
+    mocks = {
+        name: stack.enter_context(patch.object(type(pipeline.tables), name, **spec))
+        for name, spec in methods.items()
+    }
+    return stack, mocks
 
 
 # ---------------------------------------------------------------------------
@@ -590,139 +562,97 @@ def _make_fake_tdb2rnx(rinex_dest: Path, filenames: list[str] | None = None):
 # ---------------------------------------------------------------------------
 
 
+@needs_sfg
 class TestPreProcessNovatel:
-    """Tests for ``SV3Pipeline.pre_process_novatel``."""
+    """Tests for ``SV3Pipeline.pre_process_novatel`` (``sfg ingest`` mocked)."""
+
+    def _nov(self, tmp_path, catalog):
+        fake = tmp_path / "NOV770_fake.raw"
+        fake.touch()
+        return fake, _add_novatel770_entry(catalog, fake)
 
     def test_records_merge_job_after_processing(self, tmp_path, catalog):
-        """Cataloged 770 file → novatel_770_2tile called → merge job recorded."""
-        from unittest.mock import patch
-
         from earthscope_sfg_workflows.data_mgmt.model import AssetKind
 
-        fake_nov = tmp_path / "NOV770_fake.raw"
-        fake_nov.touch()
-        _add_novatel770_entry(catalog, fake_nov)
-
+        fake, entry = self._nov(tmp_path, catalog)
         pipeline = _make_pipeline(tmp_path, catalog)
-
-        with patch(_NOV770_MOCK, return_value=_successful_completed_process()) as mock_tile:
+        stack, mocks = _patch_tables(pipeline, ingest_raw={"return_value": _result(inputs=[fake])})
+        with stack:
             pipeline.pre_process_novatel()
 
-        mock_tile.assert_called_once()
-        call_kwargs = mock_tile.call_args
-        assert fake_nov in call_kwargs.kwargs.get(
-            "files", call_kwargs.args[0] if call_kwargs.args else []
-        )
-
+        mocks["ingest_raw"].assert_called_once()
+        assert [str(p) for p in mocks["ingest_raw"].call_args.args[0]] == [str(fake)]
         assert catalog.is_merge_complete(
             parent_type=AssetKind.NOVATEL770.value,
-            child_type=AssetKind.GNSSOBSTDB.value,
-            parent_ids=[catalog.assets_for(kind=AssetKind.NOVATEL770)[0].id],
-        ), "Merge job should be recorded after successful processing"
-
-    def test_idempotent_skips_when_merge_job_exists(self, tmp_path, catalog):
-        """Second call with the same entries skips ``novatel_770_2tile`` (idempotency)."""
-        from unittest.mock import patch
-
-        fake_nov = tmp_path / "NOV770_fake.raw"
-        fake_nov.touch()
-        _add_novatel770_entry(catalog, fake_nov)
-
-        pipeline = _make_pipeline(tmp_path, catalog)
-
-        with patch(_NOV770_MOCK, return_value=_successful_completed_process()) as mock_tile:
-            pipeline.pre_process_novatel()
-            pipeline.pre_process_novatel()
-
-        assert mock_tile.call_count == 1, (
-            "novatel_770_2tile should be called only once; second run should be skipped"
+            child_type=AssetKind.SFG_L0.value,
+            parent_ids=[entry.id],
         )
 
-    def test_override_reruns_despite_merge_job(self, tmp_path, catalog):
-        """``override=True`` forces re-processing even when a merge job exists."""
-        from unittest.mock import patch
+    def test_idempotent_skips_when_merge_job_exists(self, tmp_path, catalog):
+        fake, _ = self._nov(tmp_path, catalog)
+        pipeline = _make_pipeline(tmp_path, catalog)
+        stack, mocks = _patch_tables(pipeline, ingest_raw={"return_value": _result(inputs=[fake])})
+        with stack:
+            pipeline.pre_process_novatel()
+            pipeline.pre_process_novatel()
 
+        assert mocks["ingest_raw"].call_count == 1, "second run should skip the ingest"
+
+    def test_override_reruns_despite_merge_job(self, tmp_path, catalog):
         from earthscope_sfg_workflows.pipelines.config import SV3PipelineConfig
 
-        fake_nov = tmp_path / "NOV770_fake.raw"
-        fake_nov.touch()
-        _add_novatel770_entry(catalog, fake_nov)
-
+        fake, _ = self._nov(tmp_path, catalog)
         config = SV3PipelineConfig()
         config.novatel_config.override = True
         pipeline = _make_pipeline(tmp_path, catalog, config=config)
-
-        with patch(_NOV770_MOCK, return_value=_successful_completed_process()) as mock_tile:
+        stack, mocks = _patch_tables(pipeline, ingest_raw={"return_value": _result(inputs=[fake])})
+        with stack:
             pipeline.pre_process_novatel()
             pipeline.pre_process_novatel()
 
-        assert mock_tile.call_count == 2, (
-            "novatel_770_2tile should be called both times when override=True"
-        )
+        assert mocks["ingest_raw"].call_count == 2
 
     def test_raises_no_novatel_when_catalog_empty(self, tmp_path, catalog):
-        """Empty catalog raises ``NoNovatelFound``."""
         from earthscope_sfg_workflows.pipelines.exceptions import NoNovatelFound
 
-        pipeline = _make_pipeline(tmp_path, catalog)
-
         with pytest.raises(NoNovatelFound):
-            pipeline.pre_process_novatel()
+            _make_pipeline(tmp_path, catalog).pre_process_novatel()
 
-    def test_processing_error_is_handled_gracefully(self, tmp_path, catalog):
-        """If ``novatel_770_2tile`` raises, the pipeline logs the error but does NOT record a merge job."""
-        from unittest.mock import patch
+    def test_sfg_error_is_handled_gracefully(self, tmp_path, catalog):
+        """A failing ``sfg`` call is logged, not raised, and records no merge job."""
+        from earthscope_sfg_tools.sfg import SfgError
 
         from earthscope_sfg_workflows.data_mgmt.model import AssetKind
 
-        fake_nov = tmp_path / "NOV770_bad.raw"
-        fake_nov.touch()
-        entry = _add_novatel770_entry(catalog, fake_nov)
-
+        _, entry = self._nov(tmp_path, catalog)
         pipeline = _make_pipeline(tmp_path, catalog)
-
-        with patch(_NOV770_MOCK, side_effect=RuntimeError("binary exploded")):
-            # Should NOT raise — the pipeline catches and logs
+        stack, _ = _patch_tables(pipeline, ingest_raw={"side_effect": SfgError("binary exploded")})
+        with stack:
             pipeline.pre_process_novatel()
 
         assert not catalog.is_merge_complete(
             parent_type=AssetKind.NOVATEL770.value,
-            child_type=AssetKind.GNSSOBSTDB.value,
+            child_type=AssetKind.SFG_L0.value,
             parent_ids=[entry.id],
-        ), "Merge job must not be recorded when novatel_770_2tile fails"
-
-    def test_nonzero_returncode_does_not_record_merge_job(self, tmp_path, catalog):
-        """``novatel_770_2tile`` exits nonzero without raising → no merge job recorded.
-
-        The Go-binary wrapper runs ``subprocess.run(..., check=False)``, so a
-        failed conversion returns a nonzero-returncode ``CompletedProcess``
-        instead of raising. The pipeline must check ``.returncode`` itself —
-        otherwise a failed TileDB write gets recorded as a successful merge
-        and is skipped on every subsequent run.
-        """
-        import subprocess
-        from unittest.mock import patch
-
-        from earthscope_sfg_workflows.data_mgmt.model import AssetKind
-
-        fake_nov = tmp_path / "NOV770_bad.raw"
-        fake_nov.touch()
-        entry = _add_novatel770_entry(catalog, fake_nov)
-
-        pipeline = _make_pipeline(tmp_path, catalog)
-
-        failed_result = subprocess.CompletedProcess(
-            args=[], returncode=1, stdout="", stderr="tdb write failed"
         )
-        with patch(_NOV770_MOCK, return_value=failed_result):
-            # Should NOT raise out of pre_process_novatel — the pipeline catches and logs.
+
+    def test_no_ingested_files_records_no_merge_job(self, tmp_path, catalog):
+        """When every file fails to parse, the set is left for a later run."""
+        from earthscope_sfg_workflows.data_mgmt.model import AssetKind
+
+        _, entry = self._nov(tmp_path, catalog)
+        pipeline = _make_pipeline(tmp_path, catalog)
+        stack, _ = _patch_tables(
+            pipeline, ingest_raw={"return_value": _result(errors=["bad header"])}
+        )
+        with stack:
             pipeline.pre_process_novatel()
 
         assert not catalog.is_merge_complete(
             parent_type=AssetKind.NOVATEL770.value,
-            child_type=AssetKind.GNSSOBSTDB.value,
+            child_type=AssetKind.SFG_L0.value,
             parent_ids=[entry.id],
-        ), "Merge job must not be recorded when novatel_770_2tile exits nonzero"
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -730,125 +660,108 @@ class TestPreProcessNovatel:
 # ---------------------------------------------------------------------------
 
 
+@needs_sfg
 class TestGetRinexFiles:
-    """Tests for ``SV3Pipeline.get_rinex_files`` (TileDB GNSS → RINEX)."""
+    """Tests for ``SV3Pipeline.get_rinex_files`` (``sfg rinex export`` mocked)."""
+
+    def _days(self):
+        return {"return_value": [DAY.date()]}
 
     def test_creates_rinex_files_and_catalogs_them(self, tmp_path, catalog):
-        """Mock ``tdb2rnx`` success → RINEX entries appear in the catalog."""
-        from unittest.mock import patch
-
         from earthscope_sfg_workflows.data_mgmt.model import AssetKind
 
         pipeline = _make_pipeline(tmp_path, catalog)
         rinex_dest = pipeline._campaign_layout.rinex
-        rinex_dest.mkdir(parents=True, exist_ok=True)
-
-        side_fx = _make_fake_tdb2rnx(
-            rinex_dest,
-            [
-                "NCC1_2025_251_R_20252510000_01D_01S_MO.rnx",
-                "NCC1_2025_252_R_20252520000_01D_01S_MO.rnx",
-            ],
+        stack, _ = _patch_tables(
+            pipeline,
+            gnss_days=self._days(),
+            export_rinex={"side_effect": _fake_export(rinex_dest)},
         )
-
-        with patch(_TDB2RNX_MOCK, side_effect=side_fx):
+        with stack:
             pipeline.get_rinex_files()
 
-        rinex_entries = catalog.assets_for(
-            kind=AssetKind.RINEX4,
-            network=NETWORK,
-            station=STATION,
-            campaign=CAMPAIGN,
+        entries = catalog.assets_for(
+            kind=AssetKind.RINEX4, network=NETWORK, station=STATION, campaign=CAMPAIGN
         )
-        assert len(rinex_entries) == 2, "Expected two RINEX4 entries in the catalog"
-        assert all(e.kind == AssetKind.RINEX4 for e in rinex_entries)
+        assert len(entries) == 1
+        assert entries[0].timestamp_data_start.date() == DAY.date()
 
-    def test_records_merge_job_after_rinex_build(self, tmp_path, catalog):
-        """A merge job is recorded from GNSSOBSTDB → RINEX4 after a successful build."""
-        from unittest.mock import patch
-
-        from earthscope_sfg_workflows.data_mgmt.model import AssetKind
+    def test_writes_default_rinex_settings(self, tmp_path, catalog):
+        """Without a rinex_metav2.json, one is written for the station."""
+        import json
 
         pipeline = _make_pipeline(tmp_path, catalog)
-        rinex_dest = pipeline._campaign_layout.rinex
-        rinex_dest.mkdir(parents=True, exist_ok=True)
-
-        with patch(_TDB2RNX_MOCK, side_effect=_make_fake_tdb2rnx(rinex_dest)):
+        stack, _ = _patch_tables(
+            pipeline,
+            gnss_days=self._days(),
+            export_rinex={"side_effect": _fake_export(pipeline._campaign_layout.rinex)},
+        )
+        with stack:
             pipeline.get_rinex_files()
 
-        tdb_uri = pipeline._tiledb_layout.gnss_obs
-        year = int(CAMPAIGN.split("_")[0])
-        parent_ids = f"N-{NETWORK}|ST-{STATION}|SV-{CAMPAIGN}|TDB-{tdb_uri}|YEAR-{year}"
-        assert catalog.is_merge_complete(
-            parent_type=AssetKind.GNSSOBSTDB.value,
-            child_type=AssetKind.RINEX4.value,
-            parent_ids=[parent_ids],
-        ), "Merge job should be recorded after RINEX build"
+        meta = json.loads(
+            (pipeline._campaign_layout.metadata_dir / "rinex_metav2.json").read_text()
+        )
+        assert meta["marker_name"] == STATION
 
     def test_idempotent_skips_when_merge_job_exists(self, tmp_path, catalog):
-        """Second call skips ``tdb2rnx`` when the merge job already exists."""
-        from unittest.mock import patch
-
         pipeline = _make_pipeline(tmp_path, catalog)
-        rinex_dest = pipeline._campaign_layout.rinex
-        rinex_dest.mkdir(parents=True, exist_ok=True)
-
-        with patch(_TDB2RNX_MOCK, side_effect=_make_fake_tdb2rnx(rinex_dest)) as mock_tdb:
-            pipeline.get_rinex_files()
-            pipeline.get_rinex_files()
-
-        assert mock_tdb.call_count == 1, (
-            "tdb2rnx should only be invoked once; second run should be skipped"
+        stack, mocks = _patch_tables(
+            pipeline,
+            gnss_days=self._days(),
+            export_rinex={"side_effect": _fake_export(pipeline._campaign_layout.rinex)},
         )
+        with stack:
+            pipeline.get_rinex_files()
+            pipeline.get_rinex_files()
 
-    def test_override_reruns_despite_merge_job(self, tmp_path, catalog):
-        """``override=True`` forces regeneration even when merge job exists."""
-        from unittest.mock import patch
+        assert mocks["export_rinex"].call_count == 1
 
+    def test_override_reruns_and_reopens_entry(self, tmp_path, catalog):
+        """override rewrites the day's file; its catalog entry is queued for PRIDE again."""
+        import dataclasses
+
+        from earthscope_sfg_workflows.data_mgmt.model import AssetKind
         from earthscope_sfg_workflows.pipelines.config import SV3PipelineConfig
 
         config = SV3PipelineConfig()
         config.rinex_config.override = True
         pipeline = _make_pipeline(tmp_path, catalog, config=config)
-        rinex_dest = pipeline._campaign_layout.rinex
-        rinex_dest.mkdir(parents=True, exist_ok=True)
-
-        with patch(_TDB2RNX_MOCK, side_effect=_make_fake_tdb2rnx(rinex_dest)) as mock_tdb:
+        stack, mocks = _patch_tables(
+            pipeline,
+            gnss_days=self._days(),
+            export_rinex={"side_effect": _fake_export(pipeline._campaign_layout.rinex)},
+        )
+        with stack:
             pipeline.get_rinex_files()
+            (entry,) = catalog.assets_for(kind=AssetKind.RINEX4)
+            catalog.update(dataclasses.replace(entry, is_processed=True))
             pipeline.get_rinex_files()
 
-        assert mock_tdb.call_count == 2, "tdb2rnx should be invoked both times when override=True"
+        assert mocks["export_rinex"].call_count == 2
+        (entry,) = catalog.assets_for(kind=AssetKind.RINEX4)
+        assert not entry.is_processed
 
-    def test_raises_no_rinex_built_on_nonzero_returncode(self, tmp_path, catalog):
-        """``tdb2rnx`` non-zero exit raises ``NoRinexBuilt``."""
-        import subprocess
-        from unittest.mock import patch
+    def test_raises_no_rinex_built_on_sfg_error(self, tmp_path, catalog):
+        from earthscope_sfg_tools.sfg import SfgError
 
         from earthscope_sfg_workflows.pipelines.exceptions import NoRinexBuilt
 
         pipeline = _make_pipeline(tmp_path, catalog)
-
-        failed_result = subprocess.CompletedProcess(
-            args=[], returncode=1, stdout="", stderr="tdb2rnx: fatal error"
+        stack, _ = _patch_tables(
+            pipeline, gnss_days=self._days(), export_rinex={"side_effect": SfgError("fatal")}
         )
-
-        with patch(_TDB2RNX_MOCK, return_value=failed_result), pytest.raises(NoRinexBuilt):
+        with stack, pytest.raises(NoRinexBuilt):
             pipeline.get_rinex_files()
 
     def test_raises_no_rinex_built_when_no_files_produced(self, tmp_path, catalog):
-        """``tdb2rnx`` exits 0 but writes no ``.rnx`` files → ``NoRinexBuilt``."""
-        import subprocess
-        from unittest.mock import patch
-
         from earthscope_sfg_workflows.pipelines.exceptions import NoRinexBuilt
 
         pipeline = _make_pipeline(tmp_path, catalog)
-        # Ensure rinex_dest exists but stays empty
-        pipeline._campaign_layout.rinex.mkdir(parents=True, exist_ok=True)
-
-        empty_result = subprocess.CompletedProcess(args=[], returncode=0, stdout="", stderr="")
-
-        with patch(_TDB2RNX_MOCK, return_value=empty_result), pytest.raises(NoRinexBuilt):
+        stack, _ = _patch_tables(
+            pipeline, gnss_days={"return_value": []}, export_rinex={"return_value": []}
+        )
+        with stack, pytest.raises(NoRinexBuilt):
             pipeline.get_rinex_files()
 
 
@@ -966,7 +879,7 @@ class TestRinexFixture:
         assert epoch_count >= 5, f"Expected ≥5 epochs in fixture, got {epoch_count}"
 
     def test_fixture_glob_pattern_matches(self, tmp_path):
-        """The ``.rnx`` glob used by ``get_rinex_files`` matches tdb2rnx's output naming."""
+        """The ``.rnx`` glob matches ``sfg rinex export``'s RINEX 3 file naming."""
 
         dest = tmp_path / "NCC1_2025_251_R_20252510000_01D_01S_MO.rnx"
         shutil.copy(_RINEX_FIXTURE, dest)
@@ -976,71 +889,37 @@ class TestRinexFixture:
 
 
 # ---------------------------------------------------------------------------
-# TestNovatel770ToRinexPipeline (combined end-to-end flow)
+# ---------------------------------------------------------------------------
+# TestNovatel770ToRinexPipeline (combined flow)
 # ---------------------------------------------------------------------------
 
 
+@needs_sfg
 class TestNovatel770ToRinexPipeline:
-    """End-to-end flow: novatel770 cataloged → TileDB → RINEX generated.
-
-    Both binary calls are mocked so no real Go binaries are required.
-    """
-
-    def test_full_flow_novatel_to_rinex(self, tmp_path, catalog):
-        """pre_process_novatel → get_rinex_files produces RINEX catalog entries."""
-        from unittest.mock import patch
-
-        from earthscope_sfg_workflows.data_mgmt.model import AssetKind
-
-        fake_nov = tmp_path / "NOV770_fake.raw"
-        fake_nov.touch()
-        _add_novatel770_entry(catalog, fake_nov)
-
-        pipeline = _make_pipeline(tmp_path, catalog)
-        rinex_dest = pipeline._campaign_layout.rinex
-        rinex_dest.mkdir(parents=True, exist_ok=True)
-
-        with (
-            patch(_NOV770_MOCK, return_value=_successful_completed_process()),
-            patch(_TDB2RNX_MOCK, side_effect=_make_fake_tdb2rnx(rinex_dest)),
-        ):
-            pipeline.pre_process_novatel()
-            pipeline.get_rinex_files()
-
-        assert catalog.is_merge_complete(
-            parent_type=AssetKind.NOVATEL770.value,
-            child_type=AssetKind.GNSSOBSTDB.value,
-            parent_ids=[catalog.assets_for(kind=AssetKind.NOVATEL770)[0].id],
-        )
-        rinex_entries = catalog.assets_for(
-            kind=AssetKind.RINEX4, network=NETWORK, station=STATION, campaign=CAMPAIGN
-        )
-        assert len(rinex_entries) == 1
-        # Verify timestamps came from the real RINEX file (not a mock)
-        entry = rinex_entries[0]
-        assert entry.timestamp_data_start is not None
-        assert entry.timestamp_data_start.year == 2025
+    """Novatel770 cataloged → ingested → RINEX generated (``sfg`` calls mocked)."""
 
     def test_full_flow_is_idempotent(self, tmp_path, catalog):
-        """Running the full flow twice does not double-process anything."""
-        from unittest.mock import patch
+        from earthscope_sfg_workflows.data_mgmt.model import AssetKind
 
-        fake_nov = tmp_path / "NOV770_fake.raw"
-        fake_nov.touch()
-        _add_novatel770_entry(catalog, fake_nov)
-
+        fake = tmp_path / "NOV770_fake.raw"
+        fake.touch()
+        _add_novatel770_entry(catalog, fake)
         pipeline = _make_pipeline(tmp_path, catalog)
-        rinex_dest = pipeline._campaign_layout.rinex
-        rinex_dest.mkdir(parents=True, exist_ok=True)
+        stack, mocks = _patch_tables(
+            pipeline,
+            ingest_raw={"return_value": _result(inputs=[fake])},
+            gnss_days={"return_value": [DAY.date()]},
+            export_rinex={"side_effect": _fake_export(pipeline._campaign_layout.rinex)},
+        )
+        with stack:
+            for _ in range(2):
+                pipeline.pre_process_novatel()
+                pipeline.get_rinex_files()
 
-        with (
-            patch(_NOV770_MOCK, return_value=_successful_completed_process()) as mock_nov,
-            patch(_TDB2RNX_MOCK, side_effect=_make_fake_tdb2rnx(rinex_dest)) as mock_tdb,
-        ):
-            pipeline.pre_process_novatel()
-            pipeline.get_rinex_files()
-            pipeline.pre_process_novatel()
-            pipeline.get_rinex_files()
-
-        assert mock_nov.call_count == 1, "novatel_770_2tile should only run once"
-        assert mock_tdb.call_count == 1, "tdb2rnx should only run once"
+        assert mocks["ingest_raw"].call_count == 1
+        assert mocks["export_rinex"].call_count == 1
+        entries = catalog.assets_for(
+            kind=AssetKind.RINEX4, network=NETWORK, station=STATION, campaign=CAMPAIGN
+        )
+        assert len(entries) == 1
+        assert entries[0].timestamp_data_start.year == 2025
