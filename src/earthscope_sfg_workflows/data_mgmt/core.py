@@ -247,7 +247,7 @@ class FileManager:
         return network_layout
 
     def ensure_station(self, *, network: str, station: str) -> StationLayout:
-        """Materialize the station and TileDB array directories; return the layout.
+        """Materialize the station directories; return the layout.
 
         Parameters
         ----------

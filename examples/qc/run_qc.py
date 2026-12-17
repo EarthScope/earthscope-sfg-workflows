@@ -21,6 +21,7 @@ Steps:
 """
 
 from pathlib import Path
+
 from earthscope_sfg_workflows.workflows.workflow_handler import WorkflowHandler
 
 

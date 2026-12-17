@@ -472,4 +472,3 @@ Raises
 ------
 RuntimeError
     When ``S3_SYNC_BUCKET`` is not configured.
-

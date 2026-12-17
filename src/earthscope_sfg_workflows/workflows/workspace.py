@@ -148,8 +148,7 @@ class Workspace:
     ) -> StationSession:
         """Get-or-create the session for *(network, station)*, make it active, and return it.
 
-        If a session for this pair already exists it is reused — TileDB arrays
-        are only opened once.  If ``campaign`` is provided and differs from the
+        If a session for this pair already exists it is reused.  If ``campaign`` is provided and differs from the
         session's current campaign, :meth:`StationSession.set_campaign` is called
         to materialise campaign directories and update scope.
 

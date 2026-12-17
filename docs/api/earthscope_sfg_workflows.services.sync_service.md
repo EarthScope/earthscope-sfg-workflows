@@ -62,4 +62,3 @@ Parameters
 overwrite : bool, optional
     When ``True``, overwrite files that already exist on the remote.
     Default is ``False``.
-

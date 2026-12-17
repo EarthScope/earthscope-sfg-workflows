@@ -13,7 +13,7 @@ This demo shows the steps to sync TileDB arrays with preprocessed data to an S3 
 
 import os
 from pathlib import Path
-from typing import List
+
 from earthscope_sfg_workflows.config.env_config import Environment
 from earthscope_sfg_workflows.workflows.workflow_handler import WorkflowHandler
 
@@ -41,7 +41,7 @@ if __name__ == "__main__":
         print(f"Syncing station {station} data to S3")
         workflow.midprocess_sync_station_data_s3(overwrite=False)
 
-        campaigns: List[Path] = workflow.list_campaign_directories()
+        campaigns: list[Path] = workflow.list_campaign_directories()
         for campaign in campaigns:
             print(f"Syncing campaign {campaign.name} data to S3...")
             workflow.set_network_station_campaign(

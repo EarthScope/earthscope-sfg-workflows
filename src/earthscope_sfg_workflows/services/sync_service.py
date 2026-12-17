@@ -34,11 +34,11 @@ class SyncService:
     Methods
     -------
     push_station(overwrite)
-        Upload TileDB arrays for the current station to the remote backend.
+        Upload the Iceberg warehouse to the remote backend.
     push_campaign(overwrite)
         Upload SVP, RINEX, and log files for the active campaign.
     pull(overwrite)
-        Download TileDB arrays and active campaign files from the remote mirror.
+        Download the Iceberg warehouse and active campaign files from the remote mirror.
     """
 
     def __init__(self, session: StationSession) -> None:

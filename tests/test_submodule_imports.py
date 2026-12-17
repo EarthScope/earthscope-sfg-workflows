@@ -7,7 +7,6 @@ import pytest
 SUBMODULES = [
     "earthscope_sfg_workflows",
     "earthscope_sfg_workflows.logging",
-    "earthscope_sfg_workflows.utils.command_line_utils",
     "earthscope_sfg_workflows.utils.model_update",
     "earthscope_sfg_workflows.utils.custom_warnings_exceptions",
     "earthscope_sfg_workflows.config",

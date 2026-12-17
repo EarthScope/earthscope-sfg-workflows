@@ -23,13 +23,13 @@ Stop and debug when necessary. Look to the legacy repo when the solution is not 
 
 """
 from pathlib import Path
-from earthscope_sfg_workflows.workflows import WorkflowHandler
+
 from earthscope_sfg_workflows.pipelines.config import (
-    SV3PipelineConfig,
-    QCPipelineConfig,
-    RinexConfig,
     PrideConfig,
+    RinexConfig,
+    SV3PipelineConfig,
 )
+from earthscope_sfg_workflows.workflows import WorkflowHandler
 
 if __name__ == "__main__":
     # ---------------------------------------------------------------------------

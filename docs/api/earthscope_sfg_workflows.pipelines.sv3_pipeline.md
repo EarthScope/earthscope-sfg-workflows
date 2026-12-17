@@ -237,4 +237,3 @@ Returns
 -------
 None
     Returns early without raising if the merge-signature lookup fails.
-

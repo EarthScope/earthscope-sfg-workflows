@@ -6,10 +6,9 @@ import inspect
 import pkgutil
 import re
 import sys
+from collections import defaultdict
 from pathlib import Path
 from typing import Any, get_type_hints
-from collections import defaultdict
-
 
 ROOT = Path(__file__).resolve().parents[1]
 SRC = ROOT / "src"

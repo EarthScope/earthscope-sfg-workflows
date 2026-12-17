@@ -292,4 +292,3 @@ Returns
 -------
 list[Path]
     Sorted list of matching file paths.
-

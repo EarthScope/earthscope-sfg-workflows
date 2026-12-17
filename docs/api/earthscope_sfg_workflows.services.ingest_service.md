@@ -132,4 +132,3 @@ Raises
 ------
 ValueError
     If *tarball_dir* is ``None`` and no campaign with a layout is active.
-

@@ -1,7 +1,6 @@
 """One campaign's GNSS-A datasets in the SFG Iceberg catalog.
 
-:class:`CampaignTables` is what the pipelines hold in place of the old
-per-station TileDB arrays. Raw files go in through ``sfg ingest``; the
+:class:`CampaignTables` is the pipelines' handle on the catalog. Raw files go in through ``sfg ingest``; the
 pipelines then read and write the datasets as the DataFrames they already
 use (see :mod:`.frames`)::
 
@@ -61,7 +60,7 @@ def _utc(t: TimeLike) -> dt.datetime:
 
 
 def _window(start: TimeLike, end: TimeLike | None) -> tuple[dt.datetime, dt.datetime]:
-    """``[start, end)``; without *end*, the day from *start* (the TileDB convention)."""
+    """``[start, end)``; without *end*, the day from *start*."""
     s = _utc(start)
     return s, (_utc(end) if end is not None else s + dt.timedelta(days=1))
 

@@ -5303,7 +5303,7 @@ packages:
 - pypi: ../earthscope-sfg-tools
   name: earthscope-sfg-tools
   version: 0.2.1
-  sha256: d4afe6f9c77edb3fd57f5dcd7c1cae25afd224ea2147aebc998aa6f5b12b0625
+  sha256: f9dc968e803161c8886b59c3e64243ba9e2990944ad78f3cb500d6d88a983e23
   requires_dist:
   - julian>=0.14
   - numpy>=1.26
@@ -5321,13 +5321,12 @@ packages:
 - pypi: ./
   name: earthscope-sfg-workflows
   version: 0.1.0
-  sha256: 22a07614fddd269bba1394419c91c267a6e5c5f71c0582b197f352966e6f0bd3
+  sha256: ccd863433fee6108d0bd58b4f62f5197d1b2abf4ca49e87a6200f94bd4f27c6b
   requires_dist:
   - earthscope-sfg-tools[iceberg]
   - boto3>=1.40
   - botocore>=1.40
   - sqlalchemy>=2.0
-  - python-dotenv>=1.1
   - seaborn>=0.13
   - earthscope-sdk>=1.6.1
   - earthscope-cli>=1.2

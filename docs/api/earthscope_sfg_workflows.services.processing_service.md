@@ -138,4 +138,3 @@ AssertionError
 Exception
     Re-raises any exception produced by the pipeline job after logging
     the error.
-

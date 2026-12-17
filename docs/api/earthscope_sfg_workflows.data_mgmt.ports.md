@@ -483,4 +483,3 @@ Returns
 -------
 bool
     ``True`` if the file existed and was deleted.
-

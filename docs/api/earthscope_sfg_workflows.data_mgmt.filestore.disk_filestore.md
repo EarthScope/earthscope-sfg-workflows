@@ -225,4 +225,3 @@ path : UPath or str
     Destination path.
 data : bytes
     Raw bytes to write.
-

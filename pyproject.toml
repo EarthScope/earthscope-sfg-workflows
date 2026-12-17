@@ -16,7 +16,6 @@ dependencies = [
   "boto3>=1.40",
   "botocore>=1.40",
   "sqlalchemy>=2.0",
-  "python-dotenv>=1.1",
   "seaborn>=0.13",
   "earthscope-sdk>=1.6.1",
   "earthscope-cli>=1.2",
@@ -150,6 +149,8 @@ extend-select = ["TID251"]
 
 [tool.ruff.lint.per-file-ignores]
 "__init__.py" = ["F401"]
+# The API-doc generator must survive any import or introspection failure.
+"scripts/generate_api_md.py" = ["BLE001"]
 
 [tool.ruff.lint.flake8-tidy-imports.banned-api]
 "earthscope_sfg_workflows.data_mgmt.assetcatalog".msg = "Removed in RFC-A. Use workspace.add_asset / all_assets / update_asset etc., or data_mgmt.adapters.sql.SqlAssetStore directly."

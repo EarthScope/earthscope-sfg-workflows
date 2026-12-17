@@ -151,4 +151,3 @@ Returns
 -------
 StationSession
     The active session for the given ``(network, station)`` pair.
-

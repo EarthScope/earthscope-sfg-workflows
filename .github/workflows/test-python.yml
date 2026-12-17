@@ -42,7 +42,3 @@ jobs:
 
       - name: Test GARPOS install
         run: pixi run test-garpos
-        
-
-
-

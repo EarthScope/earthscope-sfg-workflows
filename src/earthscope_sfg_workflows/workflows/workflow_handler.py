@@ -112,7 +112,7 @@ class WorkflowHandler:
         handler.preprocess_run_pipeline_sv3()
 
     Sessions are created once per ``(network, station)`` pair and reused on
-    context switches — switching campaigns never rebuilds TileDB arrays.
+    context switches — switching campaigns only rebuilds the campaign's pipelines.
 
     Attributes
     ----------
@@ -157,7 +157,7 @@ class WorkflowHandler:
     midprocess_prep_garpos(survey_id, custom_filters, override_garpos_prep, override_survey_parsing, write_intermediate)
         Parse surveys then prepare GARPOS shot-data for the active campaign.
     midprocess_sync_station_data_s3(overwrite)
-        Upload station TileDB arrays to S3.
+        Upload station data to S3.
     midprocess_sync_campaign_data_s3(overwrite)
         Upload campaign processed files to S3.
     sync_from_s3(overwrite)
@@ -669,7 +669,7 @@ class WorkflowHandler:
         return True
 
     def midprocess_sync_station_data_s3(self, overwrite: bool = False, **_) -> None:
-        """Upload station TileDB arrays to S3.
+        """Upload station data to S3.
 
         Parameters
         ----------

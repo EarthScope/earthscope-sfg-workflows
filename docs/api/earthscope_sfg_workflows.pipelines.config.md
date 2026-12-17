@@ -143,4 +143,3 @@ Serialize this config to YAML at `filepath`.
 ### `SV3PipelineConfig.update(self, update_dict: dict) -> 'SV3PipelineConfig'`
 
 Return a new config with values from `update_dict` merged over current values.
-

@@ -6,6 +6,7 @@ files contained in a single directory.
 """
 
 from pathlib import Path
+
 from earthscope_sfg_tools.novatel_tools import (
     MetadataModel,
     novatel_2rinex,

@@ -860,4 +860,3 @@ Returns
 -------
 TileDBLayout
     A fully populated :class:`TileDBLayout` for the station.
-
