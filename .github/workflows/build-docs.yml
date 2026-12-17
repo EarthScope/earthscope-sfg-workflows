@@ -8,16 +8,34 @@ on:
     branches:
       - main
 
+# pixi installs earthscope-sfg-tools from ../earthscope-sfg-tools (see
+# test-python.yml), so both repos are checked out side by side.
+env:
+  SFG_TOOLS_REF: ftd-iceberg
+
 jobs:
   build-docs:
     runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: earthscope-sfg-workflows
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
+        with:
+          path: earthscope-sfg-workflows
+
+      - name: Check out earthscope-sfg-tools
+        uses: actions/checkout@v7
+        with:
+          repository: EarthScope/earthscope-sfg-tools
+          ref: ${{ env.SFG_TOOLS_REF }}
+          path: earthscope-sfg-tools
 
       - name: Set up pixi
         uses: prefix-dev/setup-pixi@v0.10.0
         with:
+          manifest-path: earthscope-sfg-workflows/pyproject.toml
           environments: docs
           locked: false
 
@@ -32,4 +50,4 @@ jobs:
         uses: actions/upload-artifact@v7
         with:
           name: site-html
-          path: _build/html/
+          path: earthscope-sfg-workflows/_build/html/

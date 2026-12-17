@@ -15,18 +15,46 @@ on:
       - 'pixi.lock'
       - '.github/workflows/test-python.yml'
   workflow_dispatch:
+    inputs:
+      sfg-tools-ref:
+        description: earthscope-sfg-tools branch, tag or commit to test against
+        required: false
+
+# pixi installs earthscope-sfg-tools from ../earthscope-sfg-tools (an editable
+# path dependency, until it is published), so both repos are checked out side by
+# side. Point SFG_TOOLS_REF at main once ftd-iceberg is merged there.
+env:
+  SFG_TOOLS_REF: ${{ inputs.sfg-tools-ref || 'ftd-iceberg' }}
 
 jobs:
   test-formatting-compile:
     runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: earthscope-sfg-workflows
     steps:
       - uses: actions/checkout@v7
+        with:
+          path: earthscope-sfg-workflows
+
+      - name: Check out earthscope-sfg-tools
+        uses: actions/checkout@v7
+        with:
+          repository: EarthScope/earthscope-sfg-tools
+          ref: ${{ env.SFG_TOOLS_REF }}
+          path: earthscope-sfg-tools
 
       - name: Set up pixi
         uses: prefix-dev/setup-pixi@v0.10.0
         with:
           pixi-version: v0.67.2
+          manifest-path: earthscope-sfg-workflows/pyproject.toml
           locked: true
+
+      # The sfg client finds the binary at src/go/build/sfg_<os>_<arch> in the
+      # checkout; without it the sfg integration tests skip.
+      - name: Build the sfg binary
+        run: pixi run make -C ../earthscope-sfg-tools/src/go
 
       - name: Check formatting with ruff
         run: pixi run format-check
