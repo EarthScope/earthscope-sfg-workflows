@@ -5303,7 +5303,7 @@ packages:
 - pypi: ../earthscope-sfg-tools
   name: earthscope-sfg-tools
   version: 0.2.1
-  sha256: f9dc968e803161c8886b59c3e64243ba9e2990944ad78f3cb500d6d88a983e23
+  sha256: f2143af3bf3ad83cbecd4b36c66b9f4dcdae2b11623114fb047352ecfc8c73c6
   requires_dist:
   - julian>=0.14
   - numpy>=1.26
